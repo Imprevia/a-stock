@@ -35,3 +35,5 @@
 ## Next Step
 
 按运行手册在个人环境启动并设置期初。确认后分批补录历史交易和本地盘后证据。
+
+截图漏行和证券名称核对见 [改进交易截图识别](improve-trading-pnl-screenshot-recognition.md)。

@@ -98,7 +98,8 @@
 .pnl-page input[type="file"] { max-width: 100%; }
 .pnl-message { padding: 10px; background: #ecf5fa; border-radius: 6px; }
 .pnl-error { background: #fff1ef; color: #8b251e; }
-.pnl-issues { margin: 0; padding-inline-start: 21px; color: #85531d; }
+.pnl-issues { margin: 0; padding-inline-start: 21px; }
+.pnl-issues, .pnl-review-needed { color: #85531d; }
 .pnl-metrics, .pnl-fields, .pnl-holdings { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
 .pnl-metrics { margin: 0; }
 .pnl-metrics div { padding: 8px; border-radius: 6px; background: #f5f8fb; }

@@ -28,7 +28,9 @@ def trading_pnl_store(engine):
                 with connection.begin():
                     yield PostgresTradingPnl(connection)
         except ProgrammingError as exc:
-            if getattr(exc.orig, "sqlstate", None) == "42P01" and "trading_pnl_" in str(exc.orig):
+            state = getattr(exc.orig, "sqlstate", None)
+            if (state == "42P01" and "trading_pnl_" in str(exc.orig)
+                    or state == "42703" and "recognition_version" in str(exc.orig)):
                 raise LedgerUnavailable("请先为个人台账运行数据库迁移") from exc
             raise
     return store
@@ -182,16 +184,26 @@ class PostgresTradingPnl:
                     revision=revision, data=_json(data))
 
     def cached_image(self, digest: str):
-        return self._one("""SELECT digest, preview, rows, hints FROM trading_pnl_images
+        return self._one("""SELECT digest, preview, rows, hints, recognition_version FROM trading_pnl_images
                          WHERE digest=:digest AND preview IS NOT NULL AND expires_at > CURRENT_TIMESTAMP""", digest=digest)
 
-    def put_image(self, image) -> None:
-        self._write("""INSERT INTO trading_pnl_images(digest, preview, rows, hints, expires_at)
-                    VALUES (:digest, :preview, CAST(:rows AS jsonb), CAST(:hints AS jsonb), CURRENT_TIMESTAMP + interval '1 day')
+    def image_recognition_states(self, digests: list[str]):
+        rows = self._all("""SELECT i.digest, i.recognition_version,
+                    i.preview IS NOT NULL AND i.expires_at > CURRENT_TIMESTAMP AS cached,
+                    EXISTS (SELECT 1 FROM trading_pnl_trades t WHERE t.digest=i.digest) AS confirmed
+                    FROM trading_pnl_images i WHERE i.digest=ANY(:digests)""", digests=digests)
+        return {row["digest"]: row for row in rows}
+
+    def put_image(self, image, version: int) -> None:
+        self._write("""INSERT INTO trading_pnl_images(digest, preview, rows, hints, recognition_version, expires_at)
+                    VALUES (:digest, :preview, CAST(:rows AS jsonb), CAST(:hints AS jsonb),
+                            :version, CURRENT_TIMESTAMP + interval '1 day')
                     ON CONFLICT(digest) DO UPDATE SET preview=EXCLUDED.preview, rows=EXCLUDED.rows,
-                    hints=EXCLUDED.hints, expires_at=EXCLUDED.expires_at
+                    hints=EXCLUDED.hints, recognition_version=EXCLUDED.recognition_version,
+                    expires_at=EXCLUDED.expires_at
                     WHERE trading_pnl_images.preview IS NULL OR trading_pnl_images.expires_at <= CURRENT_TIMESTAMP""",
-                    digest=image.digest, preview=image.image, rows=_json(image.rows), hints=_json(image.hints))
+                    digest=image.digest, preview=image.image, rows=_json(image.rows), hints=_json(image.hints),
+                    version=version)
 
     def put_draft(self, identifier: str, images: list[str]) -> str:
         self._write("""UPDATE trading_pnl_images SET expires_at=CURRENT_TIMESTAMP + interval '1 day'
@@ -219,6 +231,19 @@ class PostgresTradingPnl:
                         SELECT 1 FROM trading_pnl_drafts AS draft
                         WHERE NOT draft.finished AND draft.expires_at > CURRENT_TIMESTAMP
                         AND draft.images @> jsonb_build_array(image.digest)))""")
+
+    def screenshot_security_names(self, keys: set[tuple[date, str]]):
+        return self._all("""SELECT DISTINCT wanted.as_of, wanted.security,
+                                btrim(m.member_name) AS name, m.provider AS source
+            FROM jsonb_to_recordset(CAST(:keys AS jsonb)) AS wanted(as_of date, security text)
+            JOIN ths_sector_memberships m
+              ON m.membership_as_of=wanted.as_of AND m.member_security_id=wanted.security
+            WHERE m.quality_status='ok'
+              AND CAST(m.provider_timestamp AT TIME ZONE 'Asia/Shanghai' AS date)=wanted.as_of
+              AND length(btrim(m.member_name)) BETWEEN 1 AND 60
+              AND upper(btrim(m.member_name)) NOT IN (wanted.security, left(wanted.security, 6))
+            ORDER BY wanted.as_of, wanted.security, name, source""",
+            keys=_json([{"as_of": day.isoformat(), "security": security} for day, security in sorted(keys)]))
 
     def from_image(self, digest: str, number: int):
         return self._one("SELECT id, data FROM trading_pnl_trades WHERE digest=:digest AND row_number=:n", digest=digest, n=number)

@@ -27,6 +27,7 @@ class DraftEdit(LedgerInput):
     digest: Digest
     row_number: Annotated[int, Field(ge=0, lt=120)]
     fields: Annotated[dict, Field(max_length=30)]
+    name_edited: bool | None = None
 
 
 class Decision(DraftEdit):
@@ -147,7 +148,8 @@ def preview_edits(request: Request, identifier: DraftId, data: Review):
 
 @router.post("/drafts/{identifier}/confirm")
 def confirm_draft(request: Request, identifier: DraftId, data: Confirm):
-    return _call(_service(request, write=True).confirm, identifier, data.key, data.revision, [row.model_dump() for row in data.rows])
+    return _call(_service(request, write=True).confirm, identifier, data.key, data.revision,
+                 [row.model_dump(exclude={"name_edited"}) for row in data.rows])
 
 
 def _calculation(request: Request):

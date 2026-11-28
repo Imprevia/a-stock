@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import io
+import json
 import os
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +30,10 @@ from src.market_environment.infrastructure.persistence.postgres.trading_pnl impo
 from src.market_environment.infrastructure.providers.fuyao.limits_client import FuyaoClient
 from src.market_environment.infrastructure.providers.fuyao.market import FuyaoMarketClient
 from src.market_environment.infrastructure.providers.fuyao.trading_pnl import FuyaoPnlMarketEvidence
-from src.market_environment.infrastructure.trading_pnl_ocr import Screenshot, ScreenshotError, ScreenshotRecognizer, Word, image_digest, parse_trade_rows
+from src.market_environment.infrastructure.trading_pnl_ocr import (
+    Screenshot, ScreenshotError, ScreenshotRecognizer, ScreenshotTimeout, Word, image_digest, parse_trade_rows,
+    parse_trade_rows_legacy,
+)
 from src.market_environment.interfaces.http.routers.trading_pnl import router
 from src.market_environment.postgres_schema import create_schema
 
@@ -49,6 +53,18 @@ SYNTHETIC_LABELS = (
     (26, 660, "模拟卖出"), (250, 660, "样本股票"), (560, 660, "100股"),
     (26, 705, "01-22"), (250, 705, CODE), (730, 705, "已撤单"),
 )
+RECOVERY_LABELS = (
+    (26, 26, "今日盈亏"), (715, 26, "9,815.00"),
+    (26, 87, "2026年03月"), (760, 87, "2笔"), (26, 150, "2026年01月"),
+    (26, 242, "模拟买入"), (250, 242, "样本股票"), (560, 242, "100股"), (715, 242, "9,815.00"),
+    (26, 286, "01-21"), (560, 286, "98.15"),
+    (26, 335, "模拟买入"), (250, 335, "中科曙先"), (560, 335, "100股"), (715, 335, "9,796.00"),
+    (26, 378, "01-21"), (250, 378, CODE), (560, 378, "97.96"), (730, 378, "全部成交"),
+    (26, 441, "模拟卖出"), (250, 441, "样本股票"), (558, 441, "100股"), (715, 441, "9,800.00"),
+    (26, 480, "01-22"), (250, 480, CODE), (560, 480, "98.00"), (730, 480, "全部成交"),
+)
+# 原图中每笔交易第二行的 y 坐标，用于区分近邻和误检。
+RECOVERY_ANNOTATIONS = ((286, "9815.00"), (378, "9796.00"), (480, "9800.00"))
 
 
 def trade(**changes):
@@ -56,14 +72,14 @@ def trade(**changes):
     return Trade.model_validate({**fields, **changes})
 
 
-def synthetic_image() -> bytes:
+def synthetic_image(labels=SYNTHETIC_LABELS, *, height=770, font_size=31) -> bytes:
     font_path = Path(os.environ.get("TRADING_PNL_TEST_FONT", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"))
     if not font_path.exists():
         pytest.skip("Chinese font for the synthetic OCR fixture is not installed")
-    image = Image.new("RGB", (920, 770), "white")
+    image = Image.new("RGB", (920, height), "white")
     canvas = ImageDraw.Draw(image)
-    font = ImageFont.truetype(str(font_path), 31)
-    for x, y, label in SYNTHETIC_LABELS:
+    font = ImageFont.truetype(str(font_path), font_size)
+    for x, y, label in labels:
         canvas.text((x, y), label, font=font, fill="#222222")
     output = io.BytesIO()
     image.save(output, format="PNG")
@@ -157,6 +173,41 @@ def test_screenshot_rows_and_missing_context():
         ScreenshotRecognizer()(b"not a screenshot")
 
 
+def test_trade_location_recovers_incomplete_row_without_merging_adjacent_trades():
+    words = [Word(x, y, 30, 31, value) for x, y, value in RECOVERY_LABELS]
+    rows, hints = parse_trade_rows(words, 920, 550)
+    assert [row["fields"]["amount"] for row in rows] == [amount for _, amount in RECOVERY_ANNOTATIONS]
+    assert all(row["region"][0] <= (y + 15) / 550 <= row["region"][1]
+               for row, (y, _) in zip(rows, RECOVERY_ANNOTATIONS, strict=True))
+    first, second, third = (row["fields"] for row in rows)
+    assert (first["date"], first["side"], first["security"], first["status"]) == (DAY.isoformat(), "buy", "", "")
+    assert second["name"] == "中科曙先" and second["security"] == CODE
+    assert third["side"] == "sell"
+    assert hints == ["识别到今日盈亏摘要，请核对其交易日和估值时点", "2026年03月2笔", "2026年01月"]
+    legacy, _ = parse_trade_rows_legacy(words, 920, 550)
+    assert [row["fields"]["amount"] for row in legacy] == ["9796.00", "9800.00"]
+
+
+def test_optional_ocr_timeout_keeps_located_trades(monkeypatch):
+    ocr = ScreenshotRecognizer()
+    words = [Word(x, y, 30, 31, value) for x, y, value in RECOVERY_LABELS]
+    deadlines = []
+
+    def recognize(_image, languages, deadline):
+        deadlines.append(deadline)
+        if languages == "chi_sim":
+            raise ScreenshotTimeout("识别超时")
+        return words
+
+    monkeypatch.setattr(ocr, "_recognize", recognize)
+    image = io.BytesIO()
+    Image.new("RGB", (920, 550), "white").save(image, format="PNG")
+    assert len(ocr(image.getvalue()).rows) == 3
+    assert len(deadlines) == 3 and len(set(deadlines)) == 1
+    with pytest.raises(ScreenshotTimeout):
+        ocr.legacy(image.getvalue())
+
+
 def test_real_local_ocr_on_synthetic_layout():
     executable = os.environ.get("TRADING_PNL_TEST_TESSERACT")
     if not executable:
@@ -187,9 +238,37 @@ def test_ocr_limits_and_timeout(monkeypatch):
         ScreenshotRecognizer()(raw)
 
 
+def test_ocr_pixel_and_candidate_limits(monkeypatch):
+    from src.market_environment.infrastructure import trading_pnl_ocr
+
+    image = io.BytesIO()
+    Image.new("RGB", (8, 8), "white").save(image, format="PNG")
+    recognizer = ScreenshotRecognizer()
+    with monkeypatch.context() as limits:
+        limits.setattr(trading_pnl_ocr, "MAX_PIXELS", 63)
+        with pytest.raises(ScreenshotError, match="像素尺寸"):
+            recognizer(image.getvalue())
+    monkeypatch.setattr(recognizer, "_recognize", lambda *_: [])
+    rows = [{"fields": {"status": "filled"}}] * 121
+    monkeypatch.setattr(trading_pnl_ocr, "parse_trade_rows", lambda *_, **__: (rows, []))
+    with pytest.raises(ScreenshotError, match="请按月份分段上传"):
+        recognizer(image.getvalue())
+
+
+def upgrade_ledger_revision(connection, revision):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    version = Path(__file__).resolve().parents[1] / "alembic/versions" / f"{revision}.py"
+    spec = spec_from_file_location(revision, version)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with Operations.context(MigrationContext.configure(connection)):
+        module.upgrade()
+
+
 @pytest.fixture
 def ledger_db(request):
-    from importlib.util import module_from_spec, spec_from_file_location
     from uuid import uuid4
 
     url = os.environ.get("MARKET_ENVIRONMENT_TEST_DATABASE_URL")
@@ -202,15 +281,13 @@ def ledger_db(request):
     engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
     try:
         create_schema(engine)
-        versions = Path(__file__).resolve().parents[1] / "alembic/versions"
-        with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
-            for revision in ("0009_trading_pnl", "0010_pnl_calculation", "0011_pnl_account"):
-                spec = spec_from_file_location(revision, versions / f"{revision}.py")
-                assert spec is not None and spec.loader is not None
-                module = module_from_spec(spec)
-                spec.loader.exec_module(module)
-                module.upgrade()
-                if revision == "0009_trading_pnl" and getattr(request, "param", False):
+        with engine.begin() as connection:
+            revisions = ["0009_trading_pnl", "0010_pnl_calculation", "0011_pnl_account"]
+            if getattr(request, "param", None) != "before-recognition":
+                revisions.append("0012_pnl_recognition")
+            for revision in revisions:
+                upgrade_ledger_revision(connection, revision)
+                if revision == "0009_trading_pnl" and getattr(request, "param", False) is True:
                     connection.execute(text("UPDATE trading_pnl_state SET opening_date='2026-01-20', revision=4"))
                     connection.execute(text("INSERT INTO trading_pnl_coverage VALUES ('2026-01-21', 'no-trades')"))
                     evidence = ValuationEvidence.model_validate(valuation("2026-01-21", "102.50", cash="10"))
@@ -233,7 +310,7 @@ def fake_screenshot(blob: bytes) -> Screenshot:
     return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, ["2026年01月2笔"])
 
 
-def ledger_client(engine, recognizer=fake_screenshot, source=None, settled=date(2026, 11, 27)):
+def ledger_client(engine, recognizer=fake_screenshot, source=None, settled=date(2026, 11, 27), *, legacy=None):
     app = FastAPI()
     app.include_router(router)
     store = trading_pnl_store(engine)
@@ -243,7 +320,7 @@ def ledger_client(engine, recognizer=fake_screenshot, source=None, settled=date(
     app.state.container = SimpleNamespace(
         reads=SimpleNamespace(trading_pnl=queries),
         commands=SimpleNamespace(
-            trading_pnl=TradingPnlCommands(store, today, recognizer, image_digest),
+            trading_pnl=TradingPnlCommands(store, today, recognizer, image_digest, recognize_legacy=legacy),
             trading_pnl_backfill=backfill_service,
             trading_pnl_calculation=TradingPnlCalculation(backfill_service) if backfill_service else None,
         ),
@@ -268,6 +345,30 @@ def upload(client, blob):
     response = client.post("/api/trading-pnl/drafts", files=[("images", ("fixture.png", blob, "image/png"))])
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def seed_security_names(engine, records):
+    with engine.begin() as connection:
+        for n, (day, code, name, quality, provider, timestamp) in enumerate(records):
+            revision = f"{provider}:fixture"
+            sector = f"{880001 + n}.TI"
+            params = {"revision": revision, "sector": sector, "provider": provider, "day": day, "security": code,
+                      "name": name, "quality": quality, "timestamp": timestamp, "checksum": f"fixture-{n}"}
+            connection.execute(text("""INSERT INTO ths_catalog_revisions(revision_id, provider,
+                capability_revision, provider_timestamp, fetched_at, row_count, tag_counts_json, tag_checksums_json, checksum)
+                VALUES (:revision, :provider, 'fixture', :timestamp, CURRENT_TIMESTAMP, 1, '{}'::jsonb, '{}'::jsonb, :checksum)
+                ON CONFLICT DO NOTHING"""), params)
+            connection.execute(text("""INSERT INTO ths_sector_identities(provider, thscode, first_seen_revision_id, created_at)
+                VALUES (:provider, :sector, :revision, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING"""), params)
+            connection.execute(text("""INSERT INTO ths_sector_memberships(provider, thscode, member_security_id,
+                membership_as_of, source_revision, member_name, provider_timestamp, fetched_at, checksum, quality_status)
+                VALUES (:provider, :sector, :security, :day, :revision, :name, :timestamp, CURRENT_TIMESTAMP, :checksum, :quality)
+                ON CONFLICT DO NOTHING"""), params)
+
+
+def name_evidence(day, code, name, *, quality="ok", provider="fuyao", actual=None):
+    timestamp = datetime.combine(actual or day, time(1), tzinfo=ZoneInfo("Asia/Shanghai"))
+    return day, code, name, quality, provider, timestamp
 
 
 def confirmation(draft, key="confirmation_20260121", decision="add", count=None):
@@ -1025,6 +1126,184 @@ def test_expired_draft_preview_is_purged(ledger_db):
     store = trading_pnl_store(ledger_db)
     TradingPnlCommands(store, lambda: DAY, fake_screenshot, image_digest).cleanup_previews()
     with ledger_db.connect() as connection:
-        stored = connection.execute(text("SELECT preview, rows, hints FROM trading_pnl_images WHERE digest=:digest"),
+        stored = connection.execute(text("SELECT preview, rows, hints, recognition_version FROM trading_pnl_images WHERE digest=:digest"),
                                     {"digest": digest}).one()
-    assert tuple(stored) == (None, None, None)
+    assert tuple(stored) == (None, None, None, 2)
+
+
+@pytest.mark.parametrize("ledger_db", ["before-recognition"], indirect=True)
+def test_recognition_migration_preserves_draft_and_confirmed_image_row_numbers(ledger_db):
+    from dataclasses import replace
+
+    old_blob = b"two-records"
+    active_blob = b"old active draft"
+    expired_blob = b"old expired draft"
+    active_id = "0" * 32
+    calls = []
+
+    def legacy(blob):
+        calls.append(("legacy", blob))
+        return fake_screenshot(blob)
+
+    def current(blob):
+        calls.append(("current", blob))
+        image = fake_screenshot(blob)
+        recovered = {"fields": trade(price="96.25", amount="9625.00").model_dump(mode="json"),
+                     "raw": "找回的第一行", "region": [0.01, 0.08]}
+        return replace(image, rows=[recovered, *image.rows])
+
+    client = ledger_client(ledger_db, current, legacy=legacy)
+    set_up(client)
+    store = trading_pnl_store(ledger_db)
+    with ledger_db.begin() as connection:
+        for blob in (old_blob, active_blob, expired_blob):
+            image = fake_screenshot(blob)
+            connection.execute(text("""INSERT INTO trading_pnl_images(digest, preview, rows, hints, expires_at)
+                VALUES (:digest, :preview, CAST(:rows AS jsonb), '[]'::jsonb, CURRENT_TIMESTAMP + :expiration)"""),
+                {"digest": image.digest, "preview": image.image, "rows": json.dumps(image.rows),
+                 "expiration": timedelta(hours=1 if blob == active_blob else -1)})
+        connection.execute(text("""INSERT INTO trading_pnl_drafts(id, images, expires_at)
+            VALUES (:id, CAST(:images AS jsonb), CURRENT_TIMESTAMP + interval '1 hour')"""),
+            {"id": active_id, "images": json.dumps([image_digest(active_blob)])})
+    with store(write=True) as repo:
+        prior = repo.put_trade(trade(), image_digest(old_blob), 0, None, repo.state()["revision"])
+    with ledger_db.begin() as connection:
+        upgrade_ledger_revision(connection, "0012_pnl_recognition")
+
+    active = upload(client, active_blob)
+    assert active["id"] == active_id and active["images"][0]["legacy_recognition"]
+    assert not calls
+    old = upload(client, old_blob)
+    image = old["images"][0]
+    assert image["legacy_recognition"]
+    assert image["rows"][0]["matches"][0]["id"] == prior
+    assert image["rows"][0]["fields"]["price"] == "98.15"
+    assert image["rows"][1]["fields"]["price"] == "97.96" and not image["rows"][1]["blocked"]
+    assert calls == [("legacy", old_blob)]
+
+    updated = upload(client, expired_blob)
+    assert not updated["images"][0]["legacy_recognition"]
+    assert updated["images"][0]["rows"][0]["fields"]["price"] == "96.25"
+    assert calls[-1] == ("current", expired_blob)
+    payload = confirmation(updated, key="confirm_recovered_image", count=1)
+    saved = post(client, f'/drafts/{updated["id"]}/confirm', payload)
+    assert len(saved["saved"]) == 1
+    repeated = upload(client, expired_blob)["images"][0]
+    assert not repeated["legacy_recognition"] and repeated["rows"][0]["blocked"]
+    assert repeated["rows"][0]["matches"][0]["id"] == saved["saved"][0]["id"]
+    assert repeated["rows"][0]["fields"]["price"] == "96.25"
+
+
+def test_concurrent_uploads_share_version_and_draft(ledger_db):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2)
+
+    def recognize(blob):
+        barrier.wait(timeout=5)
+        return fake_screenshot(blob)
+
+    client = ledger_client(ledger_db, recognize)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(upload, client, b"two-records") for _ in range(2)]
+        first, second = (future.result(timeout=10) for future in futures)
+    assert first == second and not first["images"][0]["legacy_recognition"]
+    assert [row["row_number"] for row in first["images"][0]["rows"]] == [0, 1]
+
+
+def test_draft_names_use_full_code_and_agreeing_same_day_evidence(ledger_db):
+    tomorrow = DAY + timedelta(days=1)
+    other_code = "603019.SZ"
+    seed_security_names(ledger_db, [
+        name_evidence(DAY, CODE, "中科曙光"),
+        name_evidence(DAY, CODE, "中科曙光", provider="fixture"),
+        name_evidence(DAY, CODE, "603019"),
+        name_evidence(DAY, CODE, CODE),
+        name_evidence(DAY, CODE, "错误的低质量简称", quality="degraded"),
+        name_evidence(DAY, CODE, "日期不匹配", actual=tomorrow),
+        name_evidence(tomorrow, CODE, "历史简称甲"),
+        name_evidence(tomorrow, CODE, "历史简称乙", provider="fixture"),
+        name_evidence(DAY, other_code, "不同交易所"),
+    ])
+    client = ledger_client(ledger_db)
+    set_up(client)
+    draft = upload(client, b"fixture")
+    row = draft["images"][0]["rows"][0]
+    assert row["fields"]["name"] == "中科曙光"
+    assert row["name_review"] == {"status": "verified", "ocr_name": "", "reference_name": "中科曙光",
+                                 "as_of": DAY.isoformat(), "sources": ["fixture", "fuyao"]}
+    assert not get(client, f"/days/{DAY}")["trades"]
+    endpoint = f'/drafts/{draft["id"]}/preview'
+    original = {"digest": row["digest"], "row_number": row["row_number"],
+                "fields": row["fields"], "name_edited": False}
+
+    def reviewed(**changes):
+        return post(client, endpoint, {"rows": [{**original, "fields": {**row["fields"], **changes}}]})["images"][0]["rows"][0]
+
+    renamed = reviewed(security=other_code)
+    assert renamed["fields"]["name"] == "不同交易所"
+    assert reviewed(date=tomorrow.isoformat())["name_review"]["status"] == "conflict"
+    missing = reviewed(date=(tomorrow + timedelta(days=1)).isoformat())
+    assert missing["name_review"]["status"] == "missing" and missing["fields"]["name"] == ""
+    assert reviewed(security="603019")["name_review"]["status"] == "identity-needed"
+    for manual in ("个人核对简称", ""):
+        fields = {**row["fields"], "security": other_code, "name": manual}
+        result = post(client, endpoint, {"rows": [{**original, "fields": fields, "name_edited": True}]})
+        checked = result["images"][0]["rows"][0]
+        assert checked["fields"]["name"] == manual
+        assert checked["name_review"]["status"] == "differs" and checked["name_review"]["reference_name"] == "不同交易所"
+
+    # A new snapshot between preview and confirm must not replace the value the user reviewed.
+    with ledger_db.begin() as connection:
+        connection.execute(text("""UPDATE ths_sector_memberships SET member_name='后来入库的简称'
+            WHERE membership_as_of=:day AND member_security_id=:code"""), {"day": DAY, "code": CODE})
+    submitted = confirmation(draft)
+    result = post(client, f'/drafts/{draft["id"]}/confirm', submitted)
+    assert result["imported"][0]["name"] == "中科曙光"
+    assert post(client, f'/drafts/{draft["id"]}/confirm', submitted) == result
+
+
+def test_recovered_rows_and_names_through_real_ocr_and_postgres(ledger_db):
+    from time import monotonic
+
+    executable = os.environ.get("TRADING_PNL_TEST_TESSERACT")
+    if not executable:
+        pytest.skip("set TRADING_PNL_TEST_TESSERACT to verify local Chinese OCR")
+    ocr = ScreenshotRecognizer(executable)
+    client = ledger_client(ledger_db, ocr, legacy=ocr.legacy)
+    set_up(client)
+    seed_security_names(ledger_db, [name_evidence(DAY, CODE, "中科曙光")])
+    for size in (28, 31):
+        image = synthetic_image(RECOVERY_LABELS, height=550, font_size=size)
+        start = monotonic()
+        draft = upload(client, image)
+        elapsed = monotonic() - start
+        rows = draft["images"][0]["rows"]
+        matched = sum(any(row["region"][0] <= (y + size / 2) / 550 <= row["region"][1] for row in rows)
+                      for y, _ in RECOVERY_ANNOTATIONS)
+        resolved = sum(row["name_review"]["status"] == "verified" and row["fields"]["name"] == "中科曙光" for row in rows)
+        print(f"OCR {size}px: {matched}/{len(RECOVERY_ANNOTATIONS)} rows, {len(rows) - matched} false positives, "
+              f"{resolved}/1 names verified, {elapsed:.2f}s upload")
+        assert matched == len(rows) == len(RECOVERY_ANNOTATIONS)
+        assert [row["fields"]["amount"] for row in rows] == [amount for _, amount in RECOVERY_ANNOTATIONS]
+        recovered, corrected, _ = rows
+        assert recovered["fields"]["security"] == recovered["fields"]["status"] == ""
+        assert {"请核对证券代码", "请核对委托状态"}.issubset(recovered["issues"])
+        assert recovered["name_review"]["status"] == "identity-needed"
+        assert corrected["fields"]["name"] == "中科曙光" and corrected["name_review"]["ocr_name"] != "中科曙光"
+        assert resolved == 1
+
+    assert not get(client, f"/days/{DAY}")["trades"]
+    endpoint = f'/drafts/{draft["id"]}'
+    pending = confirmation(draft, key="recovered_ocr_confirmation", count=1)
+    post(client, endpoint + "/confirm", pending, 422)
+    fields = {**pending["rows"][0]["fields"], "security": CODE, "status": "filled", "filled_quantity": 100}
+    updated = post(client, endpoint + "/preview", {"rows": [{
+        "digest": recovered["digest"], "row_number": recovered["row_number"], "fields": fields, "name_edited": False,
+    }]})
+    assert updated["images"][0]["rows"][0]["name_review"]["status"] == "verified"
+    payload = confirmation(updated, key="recovered_ocr_confirmation", count=2)
+    result = post(client, endpoint + "/confirm", payload)
+    assert [row["name"] for row in result["imported"]] == ["中科曙光", "中科曙光"]
+    assert len(get(client, f"/days/{DAY}")["trades"]) == 2

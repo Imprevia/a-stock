@@ -8,13 +8,23 @@ from collections.abc import Callable
 from datetime import date, timedelta
 from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from ...domain.analysis.trading_pnl import money
-from ...domain.models.trading_pnl import EvidenceBatch, FundingConfirmation, Opening, Trade
-from ..ports.trading_pnl import RecognizedScreenshot, TradingPnlRepository, TradingPnlStore
+from ...domain.models.trading_pnl import EvidenceBatch, FundingConfirmation, LedgerDate, Opening, Security, Trade
+from ..ports.trading_pnl import RecognizedScreenshot, Row, TradingPnlRepository, TradingPnlStore
 from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl_projection import rebuild
+
+
+LEGACY_RECOGNITION = 1
+CURRENT_RECOGNITION = 2
+LEDGER_DATE = TypeAdapter(LedgerDate)
+SECURITY_CODE = TypeAdapter(Security)
+DRAFT_REQUIRED_FIELDS = {
+    "date": "交易日期", "security": "证券代码", "side": "买卖方向",
+    "status": "委托状态", "filled_quantity": "实际成交股数",
+}
 
 
 class PnlCommandError(ValueError):
@@ -56,27 +66,86 @@ def _possible_duplicate(trade: Trade, known: Trade) -> bool:
     ))
 
 
+def _screenshot_name_key(fields: dict) -> tuple[date, str] | None:
+    try:
+        return LEDGER_DATE.validate_python(fields.get("date")), SECURITY_CODE.validate_python(fields.get("security"))
+    except ValidationError:
+        return None
+
+
+def _review_name(
+    values: dict, ocr_name: str, auto_fill: bool, names: dict[tuple[date, str], dict[str, set[str]]],
+) -> tuple[dict, dict]:
+    key = _screenshot_name_key(values)
+    candidates = names.get(key, {})
+    review = {"status": "missing" if key else "identity-needed", "ocr_name": ocr_name}
+    if len(candidates) > 1:
+        review["status"] = "conflict"
+    if key is not None and len(candidates) == 1:
+        name, sources = next(iter(candidates.items()))
+        if auto_fill:
+            values = {**values, "name": name}
+        review.update(
+            status="verified" if values.get("name") == name else "differs",
+            reference_name=name, as_of=key[0].isoformat(), sources=sorted(sources),
+        )
+    elif auto_fill:
+        values = {**values, "name": ocr_name}
+    return values, review
+
+
 class TradingPnlCommands:
     def __init__(self, store: TradingPnlStore, today: Callable[[], date],
-                 recognize: Callable[[bytes], RecognizedScreenshot], digest: Callable[[bytes], str]) -> None:
+                 recognize: Callable[[bytes], RecognizedScreenshot], digest: Callable[[bytes], str], *,
+                 recognize_legacy: Callable[[bytes], RecognizedScreenshot] | None = None) -> None:
         self.store = store
         self.today = today
         self.recognize = recognize
+        self.recognize_legacy = recognize_legacy or recognize
         self.digest = digest
+
+    @staticmethod
+    def _recognition_version(image: Row | None) -> int:
+        if image and image["recognition_version"] is not None:
+            return image["recognition_version"]
+        if image and image["confirmed"]:
+            return LEGACY_RECOGNITION
+        return CURRENT_RECOGNITION
 
     def upload(self, files: list[bytes]) -> dict:
         inputs = {self.digest(raw): raw for raw in files}
+        digests = sorted(inputs)
         with self.store() as repo:
-            missing = [raw for key, raw in inputs.items() if repo.cached_image(key) is None]
-        recognized = [self.recognize(raw) for raw in missing]
+            states = repo.image_recognition_states(digests)
+        recognized: dict[str, tuple[RecognizedScreenshot, int]] = {}
+        for key, raw in inputs.items():
+            state = states.get(key)
+            if state and state["cached"]:
+                continue
+            version = self._recognition_version(state)
+            if version == LEGACY_RECOGNITION:
+                image = self.recognize_legacy(raw)
+            elif version == CURRENT_RECOGNITION:
+                image = self.recognize(raw)
+            else:
+                raise PnlCommandError("截图由其他识别版本生成，请使用支持该版本的应用", 409)
+            if image.digest != key:
+                raise PnlCommandError("截图识别结果与上传文件不一致，请重新上传", 409)
+            recognized[key] = (image, version)
         with self.store(write=True) as repo:
             repo.state(lock=True)
             repo.cleanup_images()
-            for image in recognized:
-                repo.put_image(image)
-            if any(repo.cached_image(key) is None for key in inputs):
-                raise PnlCommandError("草稿已到期，请重新上传截图", 409)
-            identifier = repo.put_draft(uuid4().hex, sorted(inputs))
+            states = repo.image_recognition_states(digests)
+            for key in digests:
+                state = states.get(key)
+                if state and state["cached"]:
+                    continue
+                result = recognized.get(key)
+                if result is None or result[1] != self._recognition_version(state):
+                    raise PnlCommandError("截图草稿或识别版本已变化，请重新上传截图", 409)
+                image, version = result
+                repo.put_image(image, version)
+            identifier = repo.put_draft(uuid4().hex, digests)
             return self._draft(repo, identifier, [])
 
     def cleanup_previews(self) -> None:
@@ -103,8 +172,15 @@ class TradingPnlCommands:
         try:
             return Trade.model_validate(raw), []
         except ValidationError as exc:
-            return None, [f'{".".join(map(str, item["loc"])) or "记录"} · {item["msg"].removeprefix("Value error, ")}'
-                          for item in exc.errors(include_url=False, include_input=False)]
+            issues = []
+            for item in exc.errors(include_url=False, include_input=False):
+                field = ".".join(map(str, item["loc"]))
+                label = DRAFT_REQUIRED_FIELDS.get(field)
+                if label and raw.get(field) in (None, ""):
+                    issues.append(f"请核对{label}")
+                else:
+                    issues.append(f'{label or field or "记录"} · {item["msg"].removeprefix("Value error, ")}')
+            return None, issues
 
     @staticmethod
     def _matches(repo: TradingPnlRepository, digest: str, number: int, trade: Trade | None) -> tuple[list[dict], bool]:
@@ -124,23 +200,44 @@ class TradingPnlCommands:
         ]
         return matches, False
 
-    def _draft(self, repo: TradingPnlRepository, identifier: str, edits: list[dict]) -> dict:
+    def _draft(self, repo: TradingPnlRepository, identifier: str, edits: list[dict], *, confirming: bool = False) -> dict:
         draft = repo.draft(identifier)
         if draft is None:
             raise PnlCommandError("导入草稿不存在、已提交或已到期", 404)
-        changes = {(entry["digest"], entry["row_number"]): entry["fields"] for entry in edits}
+        changes = {(entry["digest"], entry["row_number"]): entry for entry in edits}
         if len(changes) != len(edits):
             raise PnlCommandError("同一行出现多次")
-        images = []
-        previous: list[tuple[str, int, Trade]] = []
-        state = repo.state()
+        cached_images = {}
+        keys = set()
         for digest in draft["images"]:
             image = repo.cached_image(digest)
             if image is None:
                 raise PnlCommandError("截图草稿已到期，请重新上传", 404)
+            cached_images[digest] = image
+            if not confirming:
+                for number, entry in enumerate(image["rows"]):
+                    fields = changes.get((digest, number), entry)["fields"]
+                    if key := _screenshot_name_key(fields):
+                        keys.add(key)
+        names: dict[tuple[date, str], dict[str, set[str]]] = {}
+        if keys:
+            for evidence in repo.screenshot_security_names(keys):
+                candidates = names.setdefault((evidence["as_of"], evidence["security"]), {})
+                candidates.setdefault(evidence["name"], set()).add(evidence["source"])
+
+        images = []
+        previous: list[tuple[str, int, Trade]] = []
+        state = repo.state()
+        for digest, image in cached_images.items():
             rows = []
             for number, entry in enumerate(image["rows"]):
-                values = changes.pop((digest, number), entry["fields"])
+                edit = changes.pop((digest, number), None)
+                values = entry["fields"] if edit is None else edit["fields"]
+                review = {}
+                if not confirming:
+                    auto_fill = edit is None or edit.get("name_edited") is False
+                    values, name_review = _review_name(values, entry["fields"].get("name", ""), auto_fill, names)
+                    review["name_review"] = name_review
                 trade, issues = self._check_trade(values)
                 if trade is not None and (trade.date > self.today() or (state["opening_date"] and trade.date <= state["opening_date"])):
                     issues.append("交易日超出当前台账区间")
@@ -152,9 +249,12 @@ class TradingPnlCommands:
                             matches.append({"kind": "batch-id" if same_id else "batch-possible", "digest": other_digest,
                                             "row_number": other_number, "fields": other.model_dump(mode="json")})
                     previous.append((digest, number, trade))
-                rows.append({**entry, "fields": values, "digest": digest, "row_number": number,
+                rows.append({**entry, **review, "fields": values, "digest": digest, "row_number": number,
                              "issues": issues, "matches": matches, "blocked": blocked})
-            images.append({"digest": digest, "hints": image["hints"], "rows": rows})
+            images.append({
+                "digest": digest, "hints": image["hints"], "rows": rows,
+                "legacy_recognition": image["recognition_version"] in (None, LEGACY_RECOGNITION),
+            })
         if changes:
             raise PnlCommandError("提交包含草稿之外的记录")
         return {"id": identifier, "revision": state["revision"], "images": images}
@@ -171,7 +271,7 @@ class TradingPnlCommands:
                 raise PnlCommandError("请先确认台账期初", 409)
             if state["revision"] != revision:
                 raise PnlCommandError("台账已更新，请重新核对截图及重复记录", 409)
-            view = self._draft(repo, identifier, entries)
+            view = self._draft(repo, identifier, entries, confirming=True)
             row_by_key = {(row["digest"], row["row_number"]): row for image in view["images"] for row in image["rows"]}
             revision += 1
             saved = []

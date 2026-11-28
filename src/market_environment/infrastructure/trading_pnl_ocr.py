@@ -28,6 +28,11 @@ STATUSES = (
     ("已撤", "canceled"), ("部分成交", "partial"), ("未成交", "pending"),
     ("待成交", "pending"), ("已报", "pending"), ("全部交成", "filled"), ("成交", "filled"),
 )
+SUMMARY_LABELS = ("今日盈亏", "账户汇总", "账户总览", "资产总览", "交易记录", "成交记录", "委托记录")
+
+
+class ScreenshotTimeout(ScreenshotError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,12 @@ class ScreenshotRecognizer:
         self.timeout = timeout
 
     def __call__(self, raw: bytes) -> Screenshot:
+        return self._read(raw, legacy=False)
+
+    def legacy(self, raw: bytes) -> Screenshot:
+        return self._read(raw, legacy=True)
+
+    def _read(self, raw: bytes, *, legacy: bool) -> Screenshot:
         if not raw or len(raw) > MAX_IMAGE_BYTES:
             raise ScreenshotError("每张截图限 5 MB")
         try:
@@ -75,24 +86,36 @@ class ScreenshotRecognizer:
         deadline = monotonic() + self.timeout
         words = self._recognize(prepared, "chi_sim+eng", deadline)
         # The Latin model can read 年 and 月 as letters when next to compact digits.
-        headings = self._recognize(prepared.crop((0, 0, max(1, int(width * 0.31)), height)), "chi_sim", deadline)
-        rows, hints = parse_trade_rows(words, width, height, month_words=headings)
+        parser = parse_trade_rows_legacy if legacy else parse_trade_rows
+        headings = self._reread(prepared.crop((0, 0, max(1, int(width * 0.31)), height)), deadline, legacy)
+        rows, hints = parser(words, width, height, month_words=headings)
         if any(not row["fields"]["status"] for row in rows):
-            status_words = self._recognize(prepared.crop((int(width * 0.72), 0, width, height)), "chi_sim", deadline)
-            rows, hints = parse_trade_rows(words, width, height, month_words=headings, status_words=status_words)
+            status_words = self._reread(prepared.crop((int(width * 0.72), 0, width, height)), deadline, legacy)
+            if status_words:
+                rows, hints = parser(words, width, height, month_words=headings, status_words=status_words)
         if len(rows) > 120:
             raise ScreenshotError("截图记录过多，请按月份分段上传")
         with io.BytesIO() as preview:
             prepared.save(preview, format="JPEG", quality=88)
             return Screenshot(image_digest(raw), preview.getvalue(), "image/jpeg", rows, hints)
 
+    def _reread(self, image: Image.Image, deadline: float, legacy: bool) -> list[Word]:
+        try:
+            return self._recognize(image, "chi_sim", deadline)
+        except ScreenshotTimeout:
+            if legacy:
+                raise
+            return []
+
     def _recognize(self, image: Image.Image, languages: str, deadline: float) -> list[Word]:
+        if monotonic() >= deadline:
+            raise ScreenshotTimeout("截图识别超时，请裁剪后重试")
         with io.BytesIO() as buffer:
             image.save(buffer, format="PNG")
             pixels = buffer.getvalue()
         remaining = deadline - monotonic()
         if remaining <= 0:
-            raise ScreenshotError("截图识别超时，请裁剪后重试")
+            raise ScreenshotTimeout("截图识别超时，请裁剪后重试")
         try:
             result = subprocess.run(
                 [self.executable, "stdin", "stdout", "-l", languages, "--psm", "11", "tsv"],
@@ -100,7 +123,7 @@ class ScreenshotRecognizer:
                 env={**os.environ, "OMP_THREAD_LIMIT": "1"},
             )
         except subprocess.TimeoutExpired as exc:
-            raise ScreenshotError("截图识别超时，请裁剪后重试") from exc
+            raise ScreenshotTimeout("截图识别超时，请裁剪后重试") from exc
         except (OSError, subprocess.CalledProcessError) as exc:
             raise ScreenshotError("本地中文 OCR 不可用，请检查 Tesseract 及语言数据") from exc
         return _words(result.stdout.decode("utf-8", errors="replace"))
@@ -134,7 +157,10 @@ def _lines(words: list[Word], line_height: float) -> list[list[Word]]:
     return [sorted(line, key=lambda item: item.left) for line in lines]
 
 
-def _fields(top: list[Word], bottom: list[Word], width: int, month: tuple[int, int] | None, status_hint: str) -> dict:
+def _fields(
+    top: list[Word], bottom: list[Word], width: int, month: tuple[int, int] | None, status_hint: str,
+    *, status_text: str | None = None,
+) -> dict:
     top_text, bottom_text = _join(top), _join(bottom)
     left = _join([word for word in top + bottom if word.left < width * 0.23])
     def security_column(words: list[Word]) -> str:
@@ -144,12 +170,15 @@ def _fields(top: list[Word], bottom: list[Word], width: int, month: tuple[int, i
     day = DAY.search(left)
     clock = re.search(r"\d{2}:\d{2}(?::\d{2})?", left)
     side = "buy" if "买入" in left else "sell" if "卖出" in left else ""
-    status = next((result for label, result in STATUSES if label in top_text + bottom_text or label in status_hint), "")
+    status_source = top_text + bottom_text if status_text is None else status_text
+    status = next((result for label, result in STATUSES if label in status_source or label in status_hint), "")
     shares = SHARES.search(top_text) or SHARES.search(bottom_text)
     ordered = int(shares[2].replace(",", "")) if shares and shares[2] else None
     quantity = int(shares[1].replace(",", "")) if shares else None
     filled = quantity if status == "filled" or ordered is not None else None
-    if status == "pending" or status == "canceled" and "全部撤单" in top_text + bottom_text:
+    if status == "pending" or status == "canceled" and (
+        "全部撤单" in status_source or status_text is not None and "全部撤单" in status_hint
+    ):
         filled, ordered = 0, ordered if ordered is not None else quantity
     elif status == "canceled" and ordered is None:
         ordered = quantity
@@ -171,7 +200,7 @@ def _fields(top: list[Word], bottom: list[Word], width: int, month: tuple[int, i
     return values
 
 
-def parse_trade_rows(
+def parse_trade_rows_legacy(
     words: list[Word], width: int, height: int, *,
     month_words: list[Word] | None = None, status_words: list[Word] | None = None,
 ) -> tuple[list[dict], list[str]]:
@@ -215,6 +244,82 @@ def parse_trade_rows(
         status_hint = "".join(value for middle, value in status_lines if abs(middle - line[0].middle) < typical_height * 0.75)
         fields = _fields(top, line, width, month, status_hint)
         used.update((index - 1, index))
+        region = top + line
+        rows.append({
+            "fields": fields,
+            "raw": "\n".join(text for text in (_join(top), line_text) if text)[:400],
+            "region": [min(word.top for word in region) / height, max(word.top + word.height for word in region) / height],
+        })
+    return rows, hints[:48]
+
+
+def parse_trade_rows(
+    words: list[Word], width: int, height: int, *,
+    month_words: list[Word] | None = None, status_words: list[Word] | None = None,
+) -> tuple[list[dict], list[str]]:
+    if not words:
+        return [], []
+    line_height = median(word.height for word in words)
+    lines = _lines(words, line_height)
+    headings = []
+    for line in _lines(month_words or [], line_height):
+        if match := MONTH.search(_join(line)):
+            headings.append((median(word.middle for word in line), match))
+    statuses = [(median(word.middle for word in line), _join(line)) for line in _lines(status_words or [], line_height)]
+    rows: list[dict] = []
+    hints: list[str] = []
+    month: tuple[int, int] | None = None
+    upper: list[Word] = []
+
+    for line in lines:
+        middle = median(word.middle for word in line)
+        line_text = _join(line)
+        heading = MONTH.search(line_text)
+        while headings and headings[0][0] < middle - line_height / 2:
+            _, match = headings.pop(0)
+            month = (int(match[1]), int(match[2]))
+            hints.append(match[0])
+            upper = []
+        if headings and abs(headings[0][0] - middle) <= line_height / 2:
+            _, match = headings.pop(0)
+            heading = heading or match
+        if heading:
+            month = (int(heading[1]), int(heading[2]))
+            count = re.search(r"\d+笔", _join([word for word in line if word.left > width * 0.65]))
+            hints.append(f"{heading[0]}{count[0] if count else ''}")
+            upper = []
+            continue
+
+        left = _join([word for word in line if word.left < width * 0.23])
+        if any(left.startswith(label) for label in SUMMARY_LABELS):
+            if left.startswith("今日盈亏"):
+                hints.append("识别到今日盈亏摘要，请核对其交易日和估值时点")
+            upper = []
+            continue
+        security = _join([word for word in line if width * 0.20 <= word.left < width * 0.54])
+        direction = any(label in left for label in ("买入", "卖出"))
+        shares = SHARES.search(_join([word for word in line if width * 0.54 <= word.left < width * 0.76]))
+        has_day = DAY.search(left)
+        has_code = SECURITY.search(security)
+        if not (has_day or has_code):
+            upper = line if direction or shares else []
+            continue
+
+        top = upper if upper and middle - median(word.middle for word in upper) <= line_height * 3 else []
+        upper = []
+        # A pair of quantity and direction anchors distinguishes a damaged trade from a date label.
+        top_left = _join([word for word in top if word.left < width * 0.23])
+        top_shares = SHARES.search(_join([word for word in top if width * 0.54 <= word.left < width * 0.76]))
+        layout_match = (direction or any(label in top_left for label in ("买入", "卖出"))) and (shares or top_shares)
+        status_text = _join([word for word in line if word.left >= width * 0.72])
+        has_status = any(label in status_text for label, _ in STATUSES)
+        status_hint = "" if has_status else "".join(
+            value for y, value in statuses if abs(y - middle) < line_height * 0.75
+        )
+        if not (has_code or has_status or any(label in status_hint for label, _ in STATUSES) or layout_match):
+            continue
+
+        fields = _fields(top, line, width, month, status_hint, status_text=status_text)
         region = top + line
         rows.append({
             "fields": fields,

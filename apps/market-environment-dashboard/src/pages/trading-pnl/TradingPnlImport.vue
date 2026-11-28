@@ -15,6 +15,7 @@ const returnQuery = computed(() => ({ ...calculationQuery(route.query), month: m
 const files = ref<File[]>([])
 const draft = ref<Draft | null>(null)
 const decisions = ref<Record<string, Decision | ''>>({})
+const editedNames = new Set<string>()
 const reviewed = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -118,6 +119,7 @@ function choose(row: DraftRow, choice: Decision | ''): void {
 }
 
 function edit(row: DraftRow, fields: TradeFields): void {
+  if (row.fields.name !== fields.name) editedNames.add(key(row))
   row.fields = fields
   reviewed.value = false
   requestKey = null
@@ -141,6 +143,7 @@ async function upload(): Promise<void> {
     draft.value = await ledgerRequest<Draft>('/drafts', form)
     requestKey = null
     decisions.value = {}
+    editedNames.clear()
     reviewed.value = true
     result.value = null
     calculation.value = null
@@ -157,14 +160,17 @@ function values(row: DraftRow) {
 
 async function refreshPreview(): Promise<void> {
   if (!draft.value) return
-  draft.value = await ledgerRequest<Draft>(`/drafts/${draft.value.id}/preview`, { rows: rows.value.map(values) })
+  draft.value = await ledgerRequest<Draft>(`/drafts/${draft.value.id}/preview`, {
+    rows: rows.value.map(row => ({ ...values(row), name_edited: editedNames.has(key(row)) })),
+  })
   reviewed.value = true
   requestKey = null
   decisions.value = Object.fromEntries(rows.value.filter(row => decisions.value[key(row)] === 'skip').map(row => [key(row), 'skip']))
 }
 
 function chooseClearRows(): void {
-  rows.value.filter(row => !row.matches.length && !row.issues.length && !row.blocked).forEach(row => choose(row, 'add'))
+  rows.value.filter(row => !row.matches.length && !row.issues.length && !row.blocked
+    && (!row.name_review || row.name_review.status === 'verified')).forEach(row => choose(row, 'add'))
 }
 
 function newRequestKey(): string {
@@ -201,6 +207,16 @@ async function confirm(): Promise<void> {
 function matchLabel(kind: string): string {
   return ({ 'same-image': '相同截图记录已入账', 'same-id': '相同编号已入账', 'id-conflict': '相同编号的内容有冲突',
     'batch-id': '本批次相同编号', 'batch-possible': '本批次疑似重复', possible: '已有相似记录' } as Record<string, string>)[kind] ?? kind
+}
+
+function nameReviewLabel(review: NonNullable<DraftRow['name_review']>): string {
+  switch (review.status) {
+    case 'verified': return '证券名称已核验'
+    case 'differs': return `证券名称待核 · 同日证据显示 ${review.reference_name}`
+    case 'conflict': return '证券名称待核 · 本地同日简称有冲突'
+    case 'identity-needed': return '证券名称待核 · 请先核对交易日期及完整证券代码'
+    case 'missing': return '证券名称待核 · 本地缺少同日名称'
+  }
 }
 </script>
 
@@ -260,6 +276,7 @@ function matchLabel(kind: string): string {
           <img :src="`${LEDGER_API}/drafts/${draft.id}/images/${image.digest}`" :alt="`待核对交易截图 ${index + 1}`" />
         </details>
         <ul v-if="image.hints.length" class="pnl-positions pnl-muted"><li v-for="hint in image.hints" :key="hint">{{ hint }}</li></ul>
+        <p v-if="image.legacy_recognition" class="pnl-message">此图沿用旧识别规则。若要补录漏单，请重新截取包含月份标题和遗漏交易的区域后上传。</p>
         <p v-if="!image.rows.length">没有识别到交易行，请检查月份是否展开且截图是否完整。</p>
         <article v-for="row in image.rows" :key="row.row_number" class="pnl-edit">
           <h3>记录 {{ row.row_number + 1 }} · {{ row.fields.name || row.fields.security || '待识别证券' }}</h3>
@@ -273,6 +290,11 @@ function matchLabel(kind: string): string {
             <p class="pnl-raw">{{ row.raw }}</p>
           </details>
           <TradeFieldsForm :model-value="row.fields" @update:model-value="edit(row, $event)" />
+          <p v-if="row.name_review && reviewed" :class="row.name_review.status === 'verified' ? 'pnl-muted' : 'pnl-review-needed'">
+            {{ nameReviewLabel(row.name_review) }}
+            <span v-if="row.name_review.as_of"> · 同花顺成分快照 {{ row.name_review.as_of }}</span>
+            <span v-if="row.name_review.ocr_name && row.name_review.ocr_name !== row.fields.name"> · 识别原文 {{ row.name_review.ocr_name }}</span>
+          </p>
           <ul v-if="row.issues.length && reviewed" class="pnl-issues"><li v-for="issue in row.issues" :key="issue">{{ issue }}</li></ul>
           <ul v-if="row.matches.length" class="pnl-issues">
             <li v-for="(match, matchIndex) in row.matches" :key="matchIndex">

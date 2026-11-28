@@ -126,13 +126,20 @@ export interface DraftRow {
   region: [number, number]
   issues: string[]
   blocked: boolean
+  name_review?: {
+    status: 'verified' | 'differs' | 'missing' | 'conflict' | 'identity-needed'
+    ocr_name: string
+    reference_name?: string
+    as_of?: string
+    sources?: string[]
+  }
   matches: { kind: string; id?: number; row_number?: number; fields: TradeFields }[]
 }
 
 export interface Draft {
   id: string
   revision: number
-  images: { digest: string; hints: string[]; rows: DraftRow[] }[]
+  images: { digest: string; hints: string[]; rows: DraftRow[]; legacy_recognition?: boolean }[]
 }
 
 export const LEDGER_API = '/api/trading-pnl'

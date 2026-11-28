@@ -496,6 +496,7 @@ def build_container(
         monotonic_clock=adapters.monotonic_clock,
         scheduled_pnl=scheduled_pnl,
     )
+    screenshot_recognizer = ScreenshotRecognizer()
     commands = CommandDependencies(
         collection=collection_commands,
         full_collection=full_collection,
@@ -517,7 +518,8 @@ def build_container(
         timezone_preferences=TimezoneCommandAdapter(timezone_repository),
         ths_sectors=ths_commands,
         trading_pnl=TradingPnlCommands(
-            pnl_store, today, adapters.screenshot_recognizer or ScreenshotRecognizer(), image_digest
+            pnl_store, today, adapters.screenshot_recognizer or screenshot_recognizer, image_digest,
+            recognize_legacy=None if adapters.screenshot_recognizer else screenshot_recognizer.legacy,
         ) if pnl_store else None,
         trading_pnl_backfill=pnl_backfill,
         trading_pnl_calculation=pnl_calculation,

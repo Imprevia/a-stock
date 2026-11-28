@@ -168,6 +168,49 @@ describe('盈亏日历', () => {
     wrapper.unmount()
   })
 
+  it('显示名称核对结果，待核行可手动处理且不会批量选择', async () => {
+    const specimen = structuredClone(draft)
+    const image = specimen.images[0]
+    image.legacy_recognition = true
+    image.rows[0].name_review = { status: 'verified', ocr_name: '中科曙先', as_of: date,
+      reference_name: '测试股票', sources: ['fuyao'] }
+    image.rows.push({ ...image.rows[0], row_number: 1, fields: { ...image.rows[0].fields, name: '识别简称' },
+      name_review: { status: 'missing', ocr_name: '识别简称' } })
+    image.rows.push({ ...image.rows[0], row_number: 2, fields: { ...image.rows[0].fields, security: '', status: '' },
+      name_review: { status: 'identity-needed', ocr_name: '待核简称' }, issues: ['请核对证券代码和委托状态'] })
+    let sent: { rows: { fields: Record<string, string>; name_edited: boolean }[] } | undefined
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/preview')) {
+        sent = JSON.parse(String(options?.body))
+        const next = structuredClone(specimen)
+        next.images[0].rows[1].fields.name = sent?.rows[1].fields.name ?? ''
+        return response(next)
+      }
+      return response(specimen)
+    }))
+    const { wrapper } = await page('/trading-pnl/import?month=2026-01')
+    await uploadAndReview(wrapper)
+    expect(wrapper.text()).toContain('同花顺成分快照 2026-01-21')
+    expect(wrapper.text()).toContain('中科曙先')
+    expect(wrapper.text()).toContain('本地缺少同日名称')
+    expect(wrapper.text()).toContain('请核对证券代码和委托状态')
+    expect(wrapper.text()).toContain('重新截取包含月份标题和遗漏交易')
+    const decision = () => wrapper.findAll<HTMLSelectElement>('.pnl-select-decision select')
+    await button(wrapper, '选择无疑问记录').trigger('click')
+    expect(decision().map(item => item.element.value)).toEqual(['add', '', ''])
+    await decision()[1].setValue('add')
+    expect(decision()[1].element.value).toBe('add')
+    await decision()[2].setValue('skip')
+    const name = wrapper.findAll('.pnl-edit')[1].findAll('input[type="text"]')[1]
+    await name.setValue('')
+    await button(wrapper, '重新核对').trigger('click')
+    await flushPromises()
+    expect(sent?.rows.map(row => row.name_edited)).toEqual([false, true, false])
+    expect(sent?.rows[1].fields.name).toBe('')
+    expect(decision().map(item => item.element.value)).toEqual(['', '', 'skip'])
+    wrapper.unmount()
+  })
+
   it('只在提交补齐表单时请求 Fuyao，并列出仍待核对的日期', async () => {
     let finish: (() => void) | undefined
     const fetch = vi.fn(async (url: string, options?: RequestInit) => {
