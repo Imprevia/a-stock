@@ -367,8 +367,12 @@ def start_full_market_environment_collection(
         )
         raw_status = queries.collection_status(result.run.as_of)
         extras = _build_task_extras(raw_status=raw_status, result=result)
+        run_payload = _run_payload(result, extras=extras)
+        pnl_status = getattr(queries, "pnl_status", None)
+        if pnl_status is not None:
+            run_payload["pnlCalculation"] = pnl_status(triggered.run_id)
         payload = map_full_collection_run(
-            _run_payload(result, extras=extras),
+            run_payload,
             status_url=status_url,
         )
         if result.run.status not in {"success", "partial", "failed"}:
@@ -394,7 +398,11 @@ def market_environment_collection_run(
     raw_status = queries.collection_status(result.run.as_of)
     extras = _build_task_extras(raw_status=raw_status, result=result)
     try:
-        return map_collection_run(_run_payload(result, extras=extras))
+        payload = _run_payload(result, extras=extras)
+        pnl_status = getattr(queries, "pnl_status", None)
+        if pnl_status is not None:
+            payload["pnlCalculation"] = pnl_status(run_id)
+        return map_collection_run(payload)
     except Exception as error:
         raise_application_error(error)
 

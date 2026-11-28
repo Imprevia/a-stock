@@ -54,6 +54,9 @@ class Ledger:
     def calculation_horizon(self):
         return self.horizon
 
+    def funding(self, opening, through):
+        return {}
+
     def action_issue(self, day, security):
         return self.action_reasons.get((day, security))
 

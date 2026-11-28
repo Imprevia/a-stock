@@ -1,6 +1,7 @@
 """Explicit, replayable post-import P&L calculation."""
 
 from collections import defaultdict
+from hashlib import sha256
 from datetime import date, timedelta
 from time import monotonic
 from uuid import uuid4
@@ -65,24 +66,56 @@ class TradingPnlCalculation:
             return result
 
     def run(self, batch_id: str) -> dict:
-        cutoff = self.queries.settled_through()
+        return self._run(batch_id, self.queries.settled_through())
+
+    def run_scheduled(self, day: date) -> dict:
+        return self._run(f"scheduled:{day.isoformat()}", day, scheduled=True)
+
+    def _market_version(self, repo, day: date) -> str:
+        rows = {row["as_of"]: row["data"] for row in repo.days(day, day)}
+        keys = self.queries._valuation_keys(rows, include_unverified=False)
+        return sha256(repo.market_price_version(day, keys).encode()).hexdigest()
+
+    def _run(self, batch_id: str, cutoff: date, *, scheduled: bool = False) -> dict:
         token = uuid4().hex
         with self.store(write=True) as repo:
             state = repo.state(lock=True)
             run = repo.calculation(batch_id)
+            if scheduled and cutoff > self.queries.settled_through():
+                return _result("waiting-settlement", cutoff, None, state["revision"])
+            if scheduled and not run:
+                repo.record_calculation_batch(batch_id, cutoff)
+                run = repo.calculation(batch_id)
             if not run:
                 raise PnlCommandError("找不到有新增记录的入账批次", 404)
             if run["active"]:
                 return run["result"]
             start = run["start_date"]
             revision = state["revision"]
+            if scheduled:
+                latest = run["result"] or {}
+                if (latest.get("status") in {"complete", "skipped"} and latest.get("revision") == revision
+                        and latest.get("market_version") == self._market_version(repo, cutoff)):
+                    return latest
+                opening = state["opening_date"]
+                calendar = LocalSessions(repo.sessions(cutoff - timedelta(days=32), cutoff + timedelta(days=32)))
+                if calendar.closed(cutoff) or (opening and cutoff <= opening):
+                    return self._finish_scheduled(repo, batch_id, cutoff, revision, "skipped")
+                if opening is None:
+                    return self._finish_scheduled(repo, batch_id, cutoff, revision, "partial", [
+                        {"date": cutoff.isoformat(), "reason": "opening-required"},
+                    ])
+            if repo.other_calculation_active(batch_id):
+                result = _result("retry", start, run["horizon"], revision)
+                repo.finish_calculation(batch_id, result)
+                return result
             if start > cutoff:
                 result = _result("waiting-settlement", start, None, revision)
                 repo.finish_calculation(batch_id, result)
                 return result
             repo.claim_calculation(batch_id, token, _result("running", start, None, revision))
         try:
-            return self._calculate(batch_id, token, start, cutoff, revision)
+            return self._calculate(batch_id, token, start, cutoff, revision, scheduled=scheduled)
         except PnlCommandError as exc:
             if exc.status != 409:
                 raise
@@ -94,6 +127,20 @@ class TradingPnlCalculation:
                 result = _result("retry", start, run["horizon"], state["revision"])
                 repo.finish_calculation(batch_id, result)
                 return result
+        except Exception:
+            if scheduled:
+                with self.store(write=True) as repo:
+                    state = repo.state(lock=True)
+                    run = repo.calculation(batch_id)
+                    if run["token"] == token:
+                        repo.finish_calculation(batch_id, _result("retry", start, run["horizon"], state["revision"]))
+            raise
+
+    def _finish_scheduled(self, repo, batch_id, day, revision, status, missing=()):
+        result = _result(status, day, day if status == "complete" else None, revision, missing)
+        result["market_version"] = self._market_version(repo, day)
+        repo.finish_calculation(batch_id, result)
+        return result
 
     @staticmethod
     def _check(repo, batch_id: str, token: str, revision: int):
@@ -103,7 +150,8 @@ class TradingPnlCalculation:
             raise PnlCommandError("台账或计算状态已更新，请重试", 409)
         return state
 
-    def _calculate(self, batch_id: str, token: str, start: date, cutoff: date, revision: int) -> dict:
+    def _calculate(self, batch_id: str, token: str, start: date, cutoff: date, revision: int,
+                   *, scheduled: bool = False) -> dict:
         with self.store() as repo:
             opening = repo.state()["opening_date"]
             evidence_start = replay_start(repo, start)
@@ -133,6 +181,9 @@ class TradingPnlCalculation:
                           if (end is None or day > end) and not calendar.closed(day)
                           and not calendar.resolution(day).sufficient]
             if end is None:
+                if scheduled:
+                    return self._finish_scheduled(repo, batch_id, cutoff, revision,
+                                                  "skipped" if calendar.closed(cutoff) else "partial", unverified)
                 result = _result("partial" if unverified else "waiting-settlement", start, None, revision, unverified)
                 repo.finish_calculation(batch_id, result)
                 return result
@@ -171,6 +222,8 @@ class TradingPnlCalculation:
                 for day, security in remaining_prices
             )])
             result = _result("partial" if missing else "complete", start, end, revision, missing)
+            if scheduled:
+                result["market_version"] = self._market_version(repo, cutoff)
             repo.finish_calculation(batch_id, result)
             return result
 

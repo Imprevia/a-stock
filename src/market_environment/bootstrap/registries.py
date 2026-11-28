@@ -406,6 +406,8 @@ def _unavailable_unit_of_work() -> Any:
 
 
 def _postgres_repository_bundle(connection: Any) -> SimpleNamespace:
+    from ..infrastructure.persistence.postgres.trading_pnl import PostgresTradingPnl
+
     leases = PostgresLeaseRepository(connection)
     sector_continuity = PostgresSectorContinuityRepository(connection)
     ths_sectors = PostgresThsSectorRepository(connection)
@@ -414,6 +416,7 @@ def _postgres_repository_bundle(connection: Any) -> SimpleNamespace:
         collection_runs=PostgresCollectionRunRepository(connection),
         collection_tasks=PostgresCollectionTaskRepository(connection),
         collection_idempotency=PostgresCollectionIdempotencyRepository(connection),
+        trading_pnl=PostgresTradingPnl(connection),
         core_index_results=PostgresCoreIndexResultRepository(connection),
         leases=leases,
         trading_sessions=PostgresTradingSessionRepository(connection),

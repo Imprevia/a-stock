@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { CalendarDays, ChevronLeft, ChevronRight, Upload } from 'lucide-vue-next'
-import { calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, shanghaiDate, statusText, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
+import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, shanghaiDate, statusText, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
 import CalculationRange from './CalculationRange.vue'
 import './trading-pnl.css'
 
@@ -17,6 +17,18 @@ const month = computed(() => typeof route.query.month === 'string' && /^20\d{2}-
   ? route.query.month : shanghaiDate().slice(0, 7))
 const resultQuery = computed(() => ({ ...calculationQuery(route.query), month: month.value }))
 const data = ref<LedgerMonth | null>(null)
+const openingCash = ref('')
+const netFunding = ref('')
+const account = computed(() => data.value?.account_summary)
+const metrics = [
+  { key: 'total_assets', label: '总资产' },
+  { key: 'market_value', label: '持股市值' },
+  { key: 'total_pnl', label: '总盈亏' },
+] as const
+const fundingIssues: Record<string, string> = {
+  'opening-cash-missing': '待确认期初现金',
+  'net-funding-missing': '待确认截至当日的累计净入金',
+}
 const error = ref('')
 const notice = ref('')
 const calculationRefresh = ref(0)
@@ -106,6 +118,20 @@ async function confirmRange(): Promise<void> {
   })
 }
 
+async function confirmFunding(): Promise<void> {
+  const current = data.value
+  if (!current || (!openingCash.value && !netFunding.value)) return
+  await commit(async () => {
+    await ledgerRequest('/funding', {
+      revision: current.revision,
+      ...(openingCash.value ? { opening_cash: openingCash.value } : {}),
+      ...(netFunding.value ? { net_funding: netFunding.value, as_of: current.account_summary.as_of } : {}),
+    })
+    await load()
+    notice.value = '资金已确认。'
+  })
+}
+
 async function uploadEvidence(): Promise<void> {
   if (!evidence.value) return
   await commit(async () => {
@@ -152,6 +178,13 @@ async function fillMarketEvidence(): Promise<void> {
 }
 
 watch(month, load, { immediate: true })
+watch(() => data.value?.revision, () => {
+  openingCash.value = account.value?.opening_cash ?? ''
+  netFunding.value = account.value?.net_funding ?? ''
+})
+watch(() => account.value?.as_of, () => {
+  netFunding.value = account.value?.net_funding ?? ''
+})
 watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], () => {
   const bounds = marketBounds.value
   if (!bounds?.end) return
@@ -186,6 +219,35 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
       <button type="submit" class="pnl-button pnl-primary" :disabled="saving">确认期初空仓</button>
     </form>
     <div class="pnl-panel">
+      <section v-if="account" class="pnl-account" aria-label="账户概览">
+        <p v-if="account.as_of" class="pnl-muted">
+          {{ account.as_of }} 收盘<span v-if="!account.latest_verified"> · 最新交易日待核验</span>
+        </p>
+        <dl class="pnl-account-grid">
+          <div v-for="metric in metrics" :key="metric.key">
+            <dt>{{ metric.label }}</dt>
+            <dd class="pnl-account-value" :class="{
+              'pnl-positive': metric.key === 'total_pnl' && Number(account[metric.key].amount) > 0,
+              'pnl-negative': metric.key === 'total_pnl' && Number(account[metric.key].amount) < 0,
+            }">{{ metric.key === 'total_pnl' ? currency(account[metric.key].amount) : amount(account[metric.key].amount) }}</dd>
+            <dd v-if="account[metric.key].status === 'estimated'" class="pnl-muted">估算 · 流水待确认</dd>
+            <dd v-else-if="account[metric.key].status === 'insufficient'" class="pnl-muted">
+              {{ account[metric.key].issues.map(issue => fundingIssues[issue] ?? issueLabel(issue)).join('；') }}
+            </dd>
+          </div>
+        </dl>
+        <details v-if="data?.opening_date">
+          <summary>确认资金</summary>
+          <form class="pnl-form" @submit.prevent="confirmFunding">
+            <label>期初现金（元）<input v-model.trim="openingCash" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" /></label>
+            <label v-if="account.as_of && account.as_of > data.opening_date">
+              累计净入金（元）<input v-model.trim="netFunding" inputmode="decimal" pattern="-?[0-9]+([.][0-9]{1,2})?" />
+            </label>
+            <p>累计净入金为入金减出金，确认无变动填 0。</p>
+            <button type="submit" class="pnl-button" :disabled="saving || loading || (!openingCash && !netFunding)">确认</button>
+          </form>
+        </details>
+      </section>
       <div class="pnl-month-toolbar">
         <button type="button" class="pnl-button" aria-label="上一月" :disabled="month === '2000-01'" @click="move(-1)"><ChevronLeft :size="20" /></button>
         <h2><CalendarDays :size="19" aria-hidden="true" /> {{ label }}</h2>

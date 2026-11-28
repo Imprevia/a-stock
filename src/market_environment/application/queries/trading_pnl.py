@@ -21,8 +21,8 @@ class LocalSessions:
     def get_trading_session(self, as_of: date):
         return self.sessions.get(as_of)
 
-    def resolution(self, as_of: date):
-        return TradingDayResolver(self).resolve(as_of)
+    def resolution(self, as_of: date, *, require_previous: bool = True):
+        return TradingDayResolver(self).resolve(as_of, require_previous=require_previous)
 
     def closed(self, as_of: date) -> bool:
         if as_of.weekday() >= 5:
@@ -55,9 +55,91 @@ class TradingPnlQueries:
         with self.store() as repo:
             state = repo.state()
             days = self.range_summary(repo, state, start, end)
+            settled_through = self.settled_through()
+            summary = self.account_summary(repo, state, min(self.today(), settled_through))
             return {"month": start.strftime("%Y-%m"), "days": days, "revision": state["revision"],
                     "opening_date": state["opening_date"], "opening_positions": state["opening_positions"],
-                    "settled_through": self.settled_through()}
+                    "settled_through": settled_through, "account_summary": summary}
+
+    def account_summary(self, repo: TradingPnlRepository, state, cutoff: date) -> dict:
+        opening = state["opening_date"]
+        if opening is None or opening > cutoff:
+            missing = self._account_metric(None, ["opening-required"])
+            return {"as_of": None, "latest_verified": False, "opening_cash": None, "net_funding": None,
+                    "total_assets": missing, "market_value": missing, "total_pnl": missing}
+
+        calendar = LocalSessions(repo.sessions(opening, cutoff + timedelta(days=32)))
+        target = max((day for day, session in calendar.sessions.items()
+                      if opening < day <= cutoff and session.is_session
+                      and calendar.resolution(day, require_previous=False).sufficient), default=opening)
+        latest_verified = all(calendar.closed(day) for day in day_range(target + timedelta(days=1), cutoff))
+        positions = state["opening_positions"]
+        rows = {row["as_of"]: row["data"] for row in repo.days(opening + timedelta(days=1), target)} if target > opening else {}
+        closing = positions if target == opening else (rows.get(target) or {}).get("closing")
+        endpoints = {opening: {"opening": {}, "closing": positions, "previous_date": None},
+                     target: {"opening": {}, "closing": closing, "previous_date": None}}
+        prices = self._prices(repo, endpoints, opening, target)
+        initial, _, initial_issues = value_positions(opening, positions, prices)
+        market_value, _, holding_issues = value_positions(target, closing, prices) if closing is not None else (
+            None, [], (rows.get(target) or {}).get("issues") or ["prior-holdings-unconfirmed"])
+        estimate_start, estimate_end = repo.calculation_start(), repo.calculation_horizon()
+        coverage_gap = (rows.get(target) or {}).get("coverage_gap_date")
+        estimated = (
+            coverage_gap is not None and estimate_start is not None
+            and estimate_end is not None and estimate_start <= target <= estimate_end
+        )
+        if coverage_gap is not None and not estimated:
+            market_value = None
+            holding_issues = [*holding_issues, "coverage-unconfirmed"]
+
+        cash_change, flow_issues = self._account_cash_change(calendar, rows, opening, target, estimated)
+        funding = repo.funding(opening, target)
+        opening_cash = funding.get(opening)
+        net_funding = ZERO if target == opening else funding.get(target)
+        asset_issues = [*holding_issues, *flow_issues]
+        if opening_cash is None:
+            asset_issues.append("opening-cash-missing")
+        if net_funding is None:
+            asset_issues.append("net-funding-missing")
+        assets = None if asset_issues or market_value is None else market_value + cash_change + opening_cash + net_funding
+        pnl_issues = [*holding_issues, *flow_issues, *initial_issues]
+        pnl = None if pnl_issues or market_value is None or initial is None else market_value - initial + cash_change
+        return {
+            "as_of": target, "latest_verified": latest_verified,
+            "opening_cash": money(opening_cash) if opening_cash is not None else None,
+            "net_funding": money(net_funding) if net_funding is not None else None,
+            "total_assets": self._account_metric(assets, asset_issues, estimated),
+            "market_value": self._account_metric(market_value, holding_issues, estimated),
+            "total_pnl": self._account_metric(pnl, pnl_issues, estimated),
+        }
+
+    @staticmethod
+    def _account_cash_change(calendar, rows, opening, target, estimated) -> tuple[Decimal, list[str]]:
+        change = ZERO
+        issues = []
+        previous = opening
+        for day, row in sorted(rows.items()):
+            resolution = calendar.resolution(day)
+            if not resolution.sufficient or resolution.previous_as_of != previous:
+                issues.append("calendar-missing")
+            issues.extend(issue for issue in row["issues"] if issue != "coverage-unconfirmed" or not estimated)
+            if row["closing"] is None:
+                issues.append("prior-holdings-unconfirmed")
+            change += Decimal(row["sell_proceeds"]) - Decimal(row["buy_cost"]) + Decimal(row["cash_adjustment"])
+            previous = day
+        if previous != target or any(
+            opening < day <= target and session.is_session and day not in rows
+            for day, session in calendar.sessions.items()
+        ):
+            issues.append("calendar-missing")
+        return change, issues
+
+    @staticmethod
+    def _account_metric(value: Decimal | None, issues, estimated: bool = False) -> dict:
+        if value is None or issues:
+            return {"amount": None, "status": "insufficient", "issues": list(dict.fromkeys(issues))}
+        return {"amount": money(value), "status": "estimated" if estimated else "ok",
+                "issues": ["coverage-unconfirmed"] if estimated else []}
 
     def range_summary(self, repo: TradingPnlRepository, state, start: date, end: date, *,
                       projections: Mapping[date, dict] | None = None) -> list[dict]:

@@ -160,6 +160,7 @@ class _LegacyCoordinatorStatusReader:
 @dataclass(frozen=True, slots=True)
 class CoordinatorCollectionQueryAdapter:
     coordinator: CollectionCoordinator
+    read_pnl_status: Callable[[str], dict | None] | None = None
 
     def collection_status(self, as_of: date) -> dict[str, Any]:
         return GetCollectionStatusQuery(
@@ -170,6 +171,9 @@ class CoordinatorCollectionQueryAdapter:
         return GetCollectionRunStatusQuery(
             _LegacyCoordinatorStatusReader(self.coordinator)
         ).execute(run_id)
+
+    def pnl_status(self, run_id: str) -> dict | None:
+        return self.read_pnl_status(run_id) if self.read_pnl_status is not None else None
 
 
 @dataclass(frozen=True, slots=True)

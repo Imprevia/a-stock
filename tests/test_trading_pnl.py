@@ -204,7 +204,7 @@ def ledger_db(request):
         create_schema(engine)
         versions = Path(__file__).resolve().parents[1] / "alembic/versions"
         with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
-            for revision in ("0009_trading_pnl", "0010_pnl_calculation"):
+            for revision in ("0009_trading_pnl", "0010_pnl_calculation", "0011_pnl_account"):
                 spec = spec_from_file_location(revision, versions / f"{revision}.py")
                 assert spec is not None and spec.loader is not None
                 module = module_from_spec(spec)
@@ -293,6 +293,60 @@ def set_up(client):
     post(client, "/evidence", {"sessions": [session("2026-01-20"), session("2026-01-21", "2026-01-20"),
         session("2026-01-22", "2026-01-21"), session("2026-01-23", "2026-01-22"),
         session("2026-01-26", is_session=False), session("2026-01-27", "2026-01-23")]})
+
+
+@pytest.mark.parametrize("ledger_db", [True], indirect=True)
+def test_funding_confirmation_preserves_existing_ledger_and_audits_changes(ledger_db):
+    client = ledger_client(ledger_db, settled=DAY)
+    store = trading_pnl_store(ledger_db)
+    day = DAY.isoformat()
+    with store() as repo:
+        assert repo.funding(PREVIOUS, DAY) == {}
+        assert repo.coverage(DAY, DAY)[DAY] == "no-trades"
+    revision = post(client, "/evidence", {"sessions": [session(PREVIOUS.isoformat()), session(day, PREVIOUS.isoformat())]})["revision"]
+    saved = post(client, "/funding", {"revision": revision, "opening_cash": "100000.00", "as_of": day, "net_funding": "0"})
+    for body, status in [
+        ({"revision": revision, "opening_cash": "999"}, 409),
+        ({"revision": saved["revision"], "as_of": "2026-01-22", "net_funding": "0"}, 422),
+        ({"revision": saved["revision"], "opening_cash": "1.001"}, 422),
+    ]:
+        assert client.post("/api/trading-pnl/funding", json=body).status_code == status
+    post(client, "/funding", {"revision": saved["revision"], "as_of": day, "net_funding": "-123.45"})
+    with store() as repo:
+        assert repo.funding(PREVIOUS, DAY) == {PREVIOUS: Decimal("100000.00"), DAY: Decimal("-123.45")}
+        assert repo.coverage(DAY, DAY)[DAY] == "no-trades"
+    with ledger_db.connect() as connection:
+        result = connection.execute(text("SELECT data FROM trading_pnl_audit ORDER BY revision DESC LIMIT 1")).scalar_one()
+    assert result["changes"][day] == {"before": "0.00", "after": "-123.45"}
+
+
+def test_account_overview_uses_latest_date_and_independent_evidence(ledger_db):
+    second = date(2026, 1, 22)
+    third = date(2026, 1, 23)
+    market = FixtureMarketEvidence([])
+    client = ledger_client(ledger_db, source=market, settled=third)
+    day = DAY.isoformat()
+    set_up(client)
+    uploaded = upload(client, b"account-trade")
+    post(client, f"/drafts/{uploaded['id']}/confirm", confirmation(uploaded))
+    latest = get(client, "/months/2026-01")
+    post(client, "/coverage", {"start": day, "end": third.isoformat(), "kind": "complete", "revision": latest["revision"]})
+    post(client, "/evidence", {"valuations": [
+        valuation(day, "98.50"), valuation(second.isoformat(), None, cash="10"),
+        valuation(third.isoformat(), "100"),
+    ]})
+    overview = get(client, "/months/2025-05")["account_summary"]
+    assert overview["as_of"] == third.isoformat()
+    assert overview["market_value"]["amount"] == "10000.00"
+    assert overview["total_pnl"]["amount"] == "190.00"
+    assert overview["total_assets"]["issues"] == ["opening-cash-missing", "net-funding-missing"]
+    revision = get(client, "/months/2026-01")["revision"]
+    post(client, "/funding", {"revision": revision, "opening_cash": "10000", "as_of": third.isoformat(), "net_funding": "-100"})
+    updated = get(client, "/months/2026-01")["account_summary"]
+    assert updated["total_assets"]["amount"] == "10090.00"
+    assert updated["total_pnl"] == overview["total_pnl"]
+    assert updated["market_value"] == overview["market_value"]
+    assert market.calls == []
 
 
 def cover(client, day, revision, kind="complete", end=None):
@@ -385,6 +439,131 @@ class FixtureMarketEvidence:
         return PnlHistory(tuple(ValuationEvidence(
             date=day, actual_date=day, security=security, close=price, price_kind="original-close", source="Fuyao fixture",
         ) for day, price in self.prices.items() if start <= day <= end))
+
+
+def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db):
+    from concurrent.futures import Future
+    from src.market_environment.application.commands import FullCollectionCommand, RecoverableCollectionSubmissionService
+    from src.market_environment.application.commands.scheduled_trading_pnl import ScheduledTradingPnl
+    from src.market_environment.bootstrap.registries import _postgres_repository_bundle
+    from src.market_environment.infrastructure.persistence.postgres.connection import PostgresConnectionFactory
+    from src.market_environment.infrastructure.persistence.postgres.unit_of_work import MarketEnvironmentUnitOfWork
+    from src.market_environment.interfaces.http.dependencies import (
+        get_automation_write_enabled, get_collection_queries, get_full_collection_commands,
+    )
+    from src.market_environment.interfaces.http.routers.collection import router as collection_router
+
+    next_day = date(2026, 1, 22)
+    market = FixtureMarketEvidence([PREVIOUS.isoformat(), DAY.isoformat(), next_day.isoformat()])
+    market.prices[DAY] = "101"
+    client = ledger_client(ledger_db, source=market, settled=next_day)
+    post(client, "/opening", {"date": PREVIOUS.isoformat(), "positions": {CODE: 100}})
+    post(client, "/evidence", {
+        "sessions": [session(PREVIOUS.isoformat()), session(DAY.isoformat(), PREVIOUS.isoformat()),
+                     session(next_day.isoformat(), DAY.isoformat())],
+        "valuations": [valuation(PREVIOUS.isoformat(), "100"), valuation(DAY.isoformat(), None, cash="3"),
+                       valuation(next_day.isoformat(), "103", cash="7")],
+    })
+
+    connections = PostgresConnectionFactory(ledger_db)
+    uow = lambda: MarketEnvironmentUnitOfWork(connections, _postgres_repository_bundle)
+    market_calls = []
+    current = datetime(2026, 1, 21, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    def get_run(run_id):
+        with uow() as repo:
+            run = repo.collection_runs.get_run(run_id)
+            return SimpleNamespace(run=run, tasks=repo.collection_tasks.list_tasks(run_id)) if run else None
+
+    def execute_market(run_id):
+        market_calls.append(run_id)
+        with ledger_db.begin() as db:
+            db.execute(text("""UPDATE collection_tasks
+                SET status='success', source='fixed-market', observations=1, settled=1
+                WHERE run_id=:run"""), {"run": run_id})
+            db.execute(text("UPDATE collection_runs SET status='partial' WHERE run_id=:run"), {"run": run_id})
+
+    def submit(operation, *args):
+        future = Future()
+        future.set_result(operation(*args))
+        return future
+
+    queries = SimpleNamespace(get_run=get_run, collection_status=lambda day: {"datasets": []})
+    commands = SimpleNamespace(prepare_run_submission=lambda run_id, **_: get_run(run_id).tasks,
+                               execute_run=execute_market)
+    calc = client.app.state.container.commands.trading_pnl_calculation
+    pnl = ScheduledTradingPnl(calc, queries)
+    queries.pnl_status = pnl.status
+    submission = RecoverableCollectionSubmissionService(
+        uow, commands, queries, SimpleNamespace(submit=submit), clock=lambda: current,
+        after_execution=pnl.process,
+    )
+    full = FullCollectionCommand(uow, submission, queries, lambda: current, time(15, 30), scheduled_pnl=pnl)
+    client.app.include_router(collection_router)
+    client.app.dependency_overrides.update({
+        get_automation_write_enabled: lambda: True,
+        get_collection_queries: lambda: queries,
+        get_full_collection_commands: lambda: full,
+    })
+
+    def dispatch(key):
+        resp = client.post("/api/market-environment/collection-runs/full", headers={"Idempotency-Key": key})
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    # Leave the original day's rejected fetch retryable, while its market run stays terminal.
+    def interrupted():
+        raise RuntimeError("offline fixture interruption")
+
+    market.before_history = interrupted
+    first = dispatch("scheduled-ledger-test-first")
+    assert first["pnlCalculation"] == {"date": DAY.isoformat(), "status": "retry"}
+    assert first["status"] == "partial" and first["totalTasks"] == 7
+    assert first["tasks"][0]["source"] == "fixed-market"
+    assert client.get(first["statusUrl"]).json()["pnlCalculation"] == first["pnlCalculation"]
+    assert market_calls == [first["runId"]]
+
+    def set_lease(expired):
+        with ledger_db.begin() as db:
+            db.execute(text("""UPDATE trading_pnl_calculations SET token='worker-interrupted',
+                expires_at=clock_timestamp() + (:seconds * interval '1 second'),
+                result=jsonb_set(result, '{status}', '"running"') WHERE batch_id=:batch"""),
+                {"seconds": -1 if expired else 600, "batch": f"scheduled:{DAY.isoformat()}"})
+
+    set_lease(expired=False)
+    calls_before = market.calls.copy()
+    same_day = dispatch("scheduled-ledger-test-first")
+    assert same_day["runId"] == first["runId"]
+    assert same_day["pnlCalculation"]["status"] == "running"
+    assert market.calls == calls_before
+    set_lease(expired=True)
+    assert client.get(first["statusUrl"]).json()["pnlCalculation"]["status"] == "retry"
+    assert market.calls == calls_before
+
+    # A later authorized run resumes the original date, and does not re-run its market datasets.
+    market.before_history = lambda: None
+    current = datetime(2026, 1, 22, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    second = dispatch("scheduled-ledger-test-second")
+    assert second["pnlCalculation"] == {"date": next_day.isoformat(), "status": "complete"}
+    assert client.get(first["statusUrl"]).json()["pnlCalculation"]["status"] == "complete"
+    assert dispatch("scheduled-ledger-test-second")["runId"] == second["runId"]
+    assert market_calls == [first["runId"], second["runId"]]
+    january = get(client, "/months/2026-01")
+    assert january["account_summary"]["as_of"] == next_day.isoformat()
+    assert january["account_summary"]["total_pnl"]["amount"] == "310.00"
+    dated = {row["date"]: row for row in january["days"]}
+    assert dated[DAY.isoformat()]["estimated_pnl"] == "103.00"
+    assert dated[next_day.isoformat()]["estimated_pnl"] == get(client, f"/days/{next_day}")["estimated_pnl"] == "207.00"
+    assert get(client, f"/days/{next_day}")["coverage"] is None
+
+    holiday = date(2026, 1, 23)
+    assert calc.run_scheduled(holiday)["status"] == "waiting-settlement"
+    calc.queries.settled_through = lambda: holiday
+    assert calc.run_scheduled(holiday)["status"] == "partial"
+    post(client, "/evidence", {"sessions": [session(holiday.isoformat(), is_session=False)]})
+    market.calls.clear()
+    assert calc.run_scheduled(holiday)["status"] == "skipped"
+    assert market.calls == []
 
 
 def backfill(client, start, end=None, *, status=200, revision=None):

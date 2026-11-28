@@ -50,6 +50,13 @@
 .pnl-page .pnl-primary:hover { background: #114b62; }
 .pnl-page :focus-visible { outline: 2px solid #197b9c; outline-offset: 2px; }
 .pnl-month-toolbar { display: flex; gap: 8px; justify-content: space-between; align-items: center; }
+.pnl-account { display: grid; gap: 8px; min-width: 0; }
+.pnl-account summary { cursor: pointer; font-weight: 650; width: fit-content; }
+.pnl-account .pnl-form { margin-top: 8px; }
+.pnl-account-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 8px; margin: 0; }
+.pnl-account-grid > div { min-width: 0; padding: 10px; border-radius: 8px; background: #f3f7fa; }
+.pnl-account-grid dd { margin: 0; }
+.pnl-account-value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .pnl-month-toolbar h2 { display: flex; align-items: center; gap: 6px; text-align: center; }
 .pnl-calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
 .pnl-weekday { text-align: center; padding: 4px 0; color: var(--pnl-muted); }

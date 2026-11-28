@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from ...domain.models.trading_pnl import EvidenceBatch, Opening, Trade
+from ...domain.analysis.trading_pnl import money
+from ...domain.models.trading_pnl import EvidenceBatch, FundingConfirmation, Opening, Trade
 from ..ports.trading_pnl import RecognizedScreenshot, TradingPnlRepository, TradingPnlStore
 from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl_projection import rebuild
@@ -237,7 +238,41 @@ class TradingPnlCommands:
                 raise PnlCommandError("已有交易或覆盖确认，期初需先核对现有台账", 409)
             revision = state["revision"] + 1
             repo.set_opening(opening)
+            if state["opening_date"] is not None and state["opening_date"] != opening.date:
+                repo.reset_funding()
             repo.audit(revision, {"kind": "opening", "opening": opening.model_dump(mode="json")})
+            repo.set_revision(revision)
+            return {"revision": revision}
+
+    def confirm_funding(self, confirmation: FundingConfirmation, settled_through: date) -> dict:
+        with self.store(write=True) as repo:
+            state = repo.state(lock=True)
+            if state["revision"] != confirmation.revision:
+                raise PnlCommandError("台账已更新，请刷新后重新确认资金", 409)
+            opening = state["opening_date"]
+            if opening is None:
+                raise PnlCommandError("请先确认期初")
+            day = confirmation.as_of
+            amounts = {}
+            if confirmation.opening_cash is not None:
+                amounts[opening] = confirmation.opening_cash
+            if day is not None and confirmation.net_funding is not None:
+                if not opening < day <= settled_through:
+                    raise PnlCommandError("净入金日期应在期初之后且已结算")
+                calendar = LocalSessions(repo.sessions(day - timedelta(days=32), day))
+                if not calendar.resolution(day, require_previous=False).sufficient:
+                    raise PnlCommandError("净入金日期须为已核验的交易日")
+                amounts[day] = confirmation.net_funding
+            previous = repo.funding(opening, day or opening)
+            if all(previous.get(key) == value for key, value in amounts.items()):
+                return {"revision": state["revision"]}
+            revision = state["revision"] + 1
+            repo.put_funding(opening, amounts)
+            repo.audit(revision, {
+                "kind": "confirm-funding", "source": "user-confirmed", "opening_date": opening.isoformat(),
+                "changes": {key.isoformat(): {"before": money(previous[key]) if key in previous else None,
+                                               "after": money(value)} for key, value in amounts.items()},
+            })
             repo.set_revision(revision)
             return {"revision": revision}
 

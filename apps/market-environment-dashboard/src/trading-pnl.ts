@@ -67,6 +67,23 @@ export interface LedgerMonth {
   revision: number
   opening_date: string | null
   settled_through: string
+  account_summary: AccountSummary
+}
+
+interface AccountMetric {
+  amount: string | null
+  status: 'ok' | 'estimated' | 'insufficient'
+  issues: string[]
+}
+
+export interface AccountSummary {
+  as_of: string | null
+  latest_verified: boolean
+  opening_cash: string | null
+  net_funding: string | null
+  total_assets: AccountMetric
+  market_value: AccountMetric
+  total_pnl: AccountMetric
 }
 
 export interface MarketBackfillResult {

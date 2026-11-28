@@ -85,6 +85,14 @@ class RecoverableCollectionSubmissionService:
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     submission_lease_seconds: float = 1800.0
     task_lease_seconds: float = 1800.0
+    after_execution: Callable[[str], None] | None = None
+
+    def _execute_run(self, run_id: str):
+        try:
+            return self.commands.execute_run(run_id)
+        finally:
+            if self.after_execution is not None:
+                self.after_execution(run_id)
 
     def submit(
         self,
@@ -157,7 +165,9 @@ class RecoverableCollectionSubmissionService:
             )
 
         try:
-            submitted_task = self.executor.submit(self.commands.execute_run, run_id)
+            submitted_task = self.executor.submit(
+                self._execute_run if self.after_execution is not None else self.commands.execute_run, run_id
+            )
         except Exception as error:
             release_error: Exception | None = None
             try:

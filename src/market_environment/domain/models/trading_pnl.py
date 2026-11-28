@@ -87,6 +87,21 @@ class Opening(LedgerInput):
     positions: Annotated[dict[Security, Shares], Field(max_length=200)] = Field(default_factory=dict)
 
 
+class FundingConfirmation(LedgerInput):
+    revision: Annotated[int, Field(ge=0)]
+    opening_cash: Money | None = None
+    as_of: LedgerDate | None = None
+    net_funding: Annotated[Decimal, Field(max_digits=15, decimal_places=2)] | None = None
+
+    @model_validator(mode="after")
+    def validate_confirmation(self):
+        if (self.as_of is None) != (self.net_funding is None):
+            raise ValueError("请同时填写累计净入金和截至日期")
+        if self.opening_cash is None and self.net_funding is None:
+            raise ValueError("请填写要确认的资金金额")
+        return self
+
+
 class SessionEvidence(LedgerInput):
     date: LedgerDate
     actual_date: LedgerDate

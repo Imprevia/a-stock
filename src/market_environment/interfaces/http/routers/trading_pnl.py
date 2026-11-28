@@ -13,7 +13,8 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from ....application.commands.trading_pnl import PnlCommandError
 from ....domain.models.trading_pnl import (
-    MAX_IMAGE_BYTES, MAX_IMAGES, EvidenceBatch, LedgerDate, LedgerInput, LedgerUnavailable, Opening, ScreenshotError, Trade,
+    MAX_IMAGE_BYTES, MAX_IMAGES, EvidenceBatch, FundingConfirmation, LedgerDate, LedgerInput, LedgerUnavailable, Opening,
+    ScreenshotError, Trade,
 )
 from ..dependencies import _request_container
 
@@ -174,6 +175,11 @@ def configure_opening(request: Request, data: Opening):
 @router.post("/coverage")
 def confirm_coverage(request: Request, data: Coverage):
     return _call(_service(request, write=True).cover, data.start, data.end, data.kind, data.revision)
+
+
+@router.post("/funding")
+def confirm_funding(request: Request, data: FundingConfirmation):
+    return _call(_service(request, write=True).confirm_funding, data, _service(request).settled_through())
 
 
 @router.post("/trades/{identifier}/correction")

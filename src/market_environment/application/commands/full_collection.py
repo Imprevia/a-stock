@@ -23,6 +23,7 @@ from .collection import (
     RecoverableCollectionSubmissionService,
     RecoverableSubmissionResult,
 )
+from .scheduled_trading_pnl import ScheduledTradingPnl
 
 
 _TERMINAL_RUN_STATUSES = frozenset({"success", "partial", "failed"})
@@ -115,6 +116,7 @@ class FullCollectionCommand:
     monotonic_clock: Callable[[], float] = monotonic
     sleeper: Callable[[float], None] = sleep
     poll_interval_seconds: float = 1.0
+    scheduled_pnl: ScheduledTradingPnl | None = None
 
     def execute(
         self,
@@ -147,6 +149,10 @@ class FullCollectionCommand:
                 task_ids=task_ids,
                 now=current.astimezone(timezone.utc),
             )
+            pnl_repo = getattr(unit_of_work, "trading_pnl", None)
+            if (self.scheduled_pnl is not None and pnl_repo is not None
+                    and claim.disposition is not IdempotencyClaimDisposition.CONFLICT):
+                self.scheduled_pnl.register(pnl_repo, claim.binding.run_id, resolved_as_of)
             unit_of_work.commit()
 
         if claim.disposition is IdempotencyClaimDisposition.CONFLICT:
@@ -174,6 +180,15 @@ class FullCollectionCommand:
             if observed is None:
                 raise RuntimeError("submitted full-collection run cannot be read")
             original_run = observed
+
+        if self.scheduled_pnl is not None and self._is_terminal(original_run) and (
+            submission is None or not submission.submitted_now
+        ):
+            try:
+                self.submission_service.executor.submit(self.scheduled_pnl.process, claim.binding.run_id)
+            except RuntimeError:
+                # The admitted intent survives executor saturation or shutdown.
+                pass
 
         return FullCollectionRunResult(
             semantics=semantics,

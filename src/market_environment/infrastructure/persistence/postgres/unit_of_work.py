@@ -29,6 +29,7 @@ _REPOSITORY_NAMES = (
     "sector_results",
     "sector_backfill",
     "ths_sectors",
+    "trading_pnl",
 )
 _OPTIONAL_REPOSITORY_NAMES = frozenset(
     {
@@ -41,6 +42,7 @@ _OPTIONAL_REPOSITORY_NAMES = frozenset(
         "sector_results",
         "sector_backfill",
         "ths_sectors",
+        "trading_pnl",
     }
 )
 

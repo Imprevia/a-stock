@@ -35,6 +35,7 @@ from ..application.queries import V2MarketDataQueries
 from ..application.commands.trading_pnl import TradingPnlCommands
 from ..application.commands.trading_pnl_backfill import TradingPnlBackfill
 from ..application.commands.trading_pnl_calculation import TradingPnlCalculation
+from ..application.commands.scheduled_trading_pnl import ScheduledTradingPnl
 from ..application.queries.trading_pnl import TradingPnlQueries
 from ..domain.models import DATASET_IDS
 from ..infrastructure.collection import (
@@ -442,20 +443,6 @@ def build_container(
         coordinator,
         task_executor,
     )
-    full_collection = FullCollectionCommand(
-        unit_of_work_factory=unit_of_work_factory,
-        submission_service=RecoverableCollectionSubmissionService(
-            unit_of_work_factory=unit_of_work_factory,
-            commands=collection_commands,
-            queries=collection_queries,
-            executor=task_executor,
-            clock=lambda: _market_now(clock).astimezone(timezone.utc),
-        ),
-        queries=collection_queries,
-        clock=clock,
-        settlement_boundary=settings.settlement_time,
-        monotonic_clock=adapters.monotonic_clock,
-    )
     v2_queries = adapters.v2_queries
     if v2_queries is None:
         engine = getattr(repository, "engine", None)
@@ -476,21 +463,39 @@ def build_container(
         return now.date() if now.time() >= settings.settlement_time else now.date() - timedelta(days=1)
 
     pnl_queries = TradingPnlQueries(pnl_store, today, settled_through) if pnl_store else None
-    reads = ReadDependencies(
-        market_environment=RepositoryMarketEnvironmentQueryAdapter(repository),
-        v2_market_environment=v2_queries,
-        collection=collection_queries,
-        timezone_preferences=TimezoneQueryAdapter(timezone_repository),
-        ths_sectors=ths_queries,
-        clock=clock,
-        trading_pnl=pnl_queries,
-    )
     pnl_backfill = TradingPnlBackfill(
         pnl_store, pnl_queries, FuyaoPnlMarketEvidence(
             FuyaoClient(transport_gateway=transport_gateway),
             FuyaoMarketClient(transport_gateway=transport_gateway),
         ),
     ) if pnl_queries else None
+    pnl_calculation = TradingPnlCalculation(pnl_backfill) if pnl_backfill else None
+    scheduled_pnl = ScheduledTradingPnl(pnl_calculation, collection_queries) if pnl_calculation else None
+    reads = ReadDependencies(
+        market_environment=RepositoryMarketEnvironmentQueryAdapter(repository),
+        v2_market_environment=v2_queries,
+        collection=CoordinatorCollectionQueryAdapter(coordinator, scheduled_pnl.status if scheduled_pnl else None),
+        timezone_preferences=TimezoneQueryAdapter(timezone_repository),
+        ths_sectors=ths_queries,
+        clock=clock,
+        trading_pnl=pnl_queries,
+    )
+    full_collection = FullCollectionCommand(
+        unit_of_work_factory=unit_of_work_factory,
+        submission_service=RecoverableCollectionSubmissionService(
+            unit_of_work_factory=unit_of_work_factory,
+            commands=collection_commands,
+            queries=collection_queries,
+            executor=task_executor,
+            clock=lambda: _market_now(clock).astimezone(timezone.utc),
+            after_execution=scheduled_pnl.process if scheduled_pnl else None,
+        ),
+        queries=collection_queries,
+        clock=clock,
+        settlement_boundary=settings.settlement_time,
+        monotonic_clock=adapters.monotonic_clock,
+        scheduled_pnl=scheduled_pnl,
+    )
     commands = CommandDependencies(
         collection=collection_commands,
         full_collection=full_collection,
@@ -515,7 +520,7 @@ def build_container(
             pnl_store, today, adapters.screenshot_recognizer or ScreenshotRecognizer(), image_digest
         ) if pnl_store else None,
         trading_pnl_backfill=pnl_backfill,
-        trading_pnl_calculation=TradingPnlCalculation(pnl_backfill) if pnl_backfill else None,
+        trading_pnl_calculation=pnl_calculation,
     )
     return ApplicationContainer(
         settings=settings,

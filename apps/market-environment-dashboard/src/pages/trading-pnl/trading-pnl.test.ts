@@ -66,6 +66,41 @@ function button(wrapper: Awaited<ReturnType<typeof page>>['wrapper'], label: str
 }
 
 describe('盈亏日历', () => {
+  it('历史月份保留最新账户概览，补录明确确认的零净入金', async () => {
+    const requests: unknown[] = []
+    const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/funding')) {
+        requests.push(JSON.parse(String(options?.body)))
+        return response({ revision: 8 })
+      }
+      return response({
+        ...january, month: url.split('/').at(-1), revision: requests.length ? 8 : 7,
+        account_summary: {
+          as_of: '2026-11-27', latest_verified: true, opening_cash: '100000.00', net_funding: requests.length ? '0.00' : null,
+          total_assets: requests.length ? { amount: '99500.00', status: 'ok', issues: [] }
+            : { amount: null, status: 'insufficient', issues: ['net-funding-missing'] },
+          market_value: { amount: '39500.00', status: 'ok', issues: [] },
+          total_pnl: { amount: '-500.00', status: 'estimated', issues: ['coverage-unconfirmed'] },
+        },
+      })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const { wrapper } = await page('/trading-pnl?month=2026-01')
+    const overview = () => wrapper.get('[aria-label="账户概览"]')
+    expect(overview().text()).toContain('待确认截至当日的累计净入金')
+    expect(overview().text()).toContain('估算 · 流水待确认')
+    await wrapper.get('[aria-label="下一月"]').trigger('click')
+    await flushPromises()
+    expect(overview().text()).toContain('2026-11-27 收盘')
+    expect(overview().text()).toContain('¥39,500.00')
+    await overview().findAll('input')[1]!.setValue('0')
+    await overview().get('form').trigger('submit')
+    await flushPromises()
+    expect(requests).toEqual([{ revision: 7, opening_cash: '100000.00', net_funding: '0', as_of: '2026-11-27' }])
+    expect(overview().text()).toContain('¥99,500.00')
+    wrapper.unmount()
+  })
+
   it('区分休市、缺数据和零值，并从明细返回原月份', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url.includes('/days/')) return response(day)

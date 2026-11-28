@@ -59,6 +59,22 @@ class PostgresTradingPnl:
     def set_revision(self, revision: int) -> None:
         self._write("UPDATE trading_pnl_state SET revision=:revision WHERE singleton", revision=revision)
 
+    def funding(self, opening: date, through: date):
+        return {row["as_of"]: row["amount"] for row in self._all("""
+            SELECT as_of, amount FROM trading_pnl_funding
+            WHERE opening_date=:opening AND as_of IN (:opening, :through)
+        """, opening=opening, through=through)}
+
+    def put_funding(self, opening: date, amounts) -> None:
+        for day, amount in amounts.items():
+            self._write("""INSERT INTO trading_pnl_funding(opening_date, as_of, amount)
+                        VALUES (:opening, :day, :amount)
+                        ON CONFLICT (opening_date, as_of) DO UPDATE SET amount=EXCLUDED.amount""",
+                        opening=opening, day=day, amount=amount)
+
+    def reset_funding(self) -> None:
+        self._write("DELETE FROM trading_pnl_funding")
+
     def operation(self, key: str):
         return self._one("SELECT kind, input_hash, result FROM trading_pnl_operations WHERE id=:key", key=key)
 
@@ -70,6 +86,36 @@ class PostgresTradingPnl:
     def record_calculation_batch(self, batch_id: str, start: date) -> None:
         self._write("""INSERT INTO trading_pnl_calculations(batch_id, start_date) VALUES (:batch, :start)""",
                     batch=batch_id, start=start)
+
+    def record_scheduled_run(self, run_id: str, day: date) -> None:
+        self._write("""INSERT INTO trading_pnl_scheduled_runs(run_id, as_of)
+                    VALUES (:run, :day) ON CONFLICT (run_id) DO NOTHING""", run=run_id, day=day)
+
+    def scheduled_run_date(self, run_id: str) -> date | None:
+        row = self._one("SELECT as_of FROM trading_pnl_scheduled_runs WHERE run_id=:run", run=run_id)
+        return row["as_of"] if row else None
+
+    def recoverable_scheduled_dates(self, before: date):
+        return [row["as_of"] for row in self._all("""
+            SELECT DISTINCT intent.as_of FROM trading_pnl_scheduled_runs AS intent
+            JOIN collection_runs AS market USING(run_id)
+            LEFT JOIN trading_pnl_calculations AS pnl
+              ON pnl.batch_id = 'scheduled:' || to_char(intent.as_of, 'YYYY-MM-DD')
+            WHERE intent.as_of < :day AND market.status IN ('success', 'partial', 'failed')
+              AND (pnl.expires_at IS NULL OR pnl.expires_at <= clock_timestamp())
+              AND (pnl.result IS NULL OR pnl.result->>'status' IN ('running', 'retry'))
+            ORDER BY intent.as_of DESC LIMIT 1
+        """, day=before)]
+
+    def other_calculation_active(self, batch_id: str) -> bool:
+        return self._one("""SELECT 1 FROM trading_pnl_calculations
+                         WHERE batch_id<>:batch AND expires_at>clock_timestamp() LIMIT 1""", batch=batch_id) is not None
+
+    def market_price_version(self, day: date, keys: set[tuple[date, str]]) -> str:
+        if not keys:
+            return ""
+        rows = self.original_closes(min(as_of for as_of, _ in keys), day, sorted({code for _, code in keys}))
+        return _json([str(row["checksum"]) for row in rows if (row["as_of"], row["security_id"]) in keys])
 
     def calculation(self, batch_id: str):
         return self._one("""SELECT start_date, horizon, result, token,

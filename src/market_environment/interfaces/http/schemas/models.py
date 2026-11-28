@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer, model_validator
 
 from ....domain.policies.limit_facts import PROMOTION_RULE_VERSION
 from ....timezone_preferences import validate_timezone
@@ -1280,6 +1280,11 @@ class CollectionTaskResponse(BaseModel):
         return self
 
 
+class ScheduledPnlStatus(BaseModel):
+    date: date
+    status: Literal["pending", "running", "complete", "partial", "retry", "skipped", "waiting-settlement"]
+
+
 class CollectionRunResponse(BaseModel):
     runId: str
     asOf: date
@@ -1291,6 +1296,14 @@ class CollectionRunResponse(BaseModel):
     startedAt: datetime | None
     completedAt: datetime | None
     tasks: list[CollectionTaskResponse]
+    pnlCalculation: ScheduledPnlStatus | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_run(self, handler):
+        data = handler(self)
+        if self.pnlCalculation is None:
+            data.pop("pnlCalculation", None)
+        return data
 
 
 class FullCollectionRunResponse(CollectionRunResponse):
