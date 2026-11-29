@@ -17,7 +17,7 @@
 
 ## Completion Evidence
 
-- [OpenSpec 任务](../../../openspec/changes/optimize-truenas-k3s-deployment/tasks.md) 定义验收范围。
+- [OpenSpec 任务](../../../openspec/changes/archive/2026-11-29-optimize-truenas-k3s-deployment/tasks.md) 定义验收范围。9 项任务已完成，发布契约已同步至 [TrueNAS k3s 主规格](../../../openspec/specs/truenas-k3s-deployment/spec.md)，变更已归档。
 - [整入口模拟](../../../tests/test_truenas_ordinary_release_entry.py) 12 项和[调度守卫](../../../tests/test_truenas_scheduling_guard.py) 49 项通过。整入口使用真实发布脚本与本地 HTTP 夹具。快速路径执行 **1 次** `component=all --no-hooks --atomic --wait`，运行 **0 次**迁移 hook。首次安装、前向迁移和配置更新各执行 **3 次** Helm 写入，分别为 database、service 和最终 all，均只运行 **1 次**迁移 hook。
 - 移除受审提交、写前镜像摘要漂移、已有历史 CronJob 或 namespace Job 均阻断下一次 Helm 写入。Helm 写入失败、写后状态不可读、Ready Pod 镜像错误、Secret 身份变动和配置入口失败均返回非零。整入口用例核对回执和日志不含夹具凭据及 HTTP 正文。
 - PostgreSQL 16.4 环回隔离环境和定向部署套件通过 230 项。覆盖 Alembic 只读事务和 search path、镜像差异、Helm 清单、HTTP 验收、回执及受控配置切换。
@@ -30,8 +30,8 @@
 
 ## Remaining Gaps
 
-- 实际耗时和首次生产快速路径验收待独立发布授权。此次证据来自本地镜像、隔离 PostgreSQL 和模拟目标。
+- 首次生产快速路径已于 2026-11-29 验收。真实耗时、归档字节数、一次 Helm 更新及零迁移 Job 证据见[发布记录](deploy-release-optimization-20261129.md)。
 
 ## Next Step
 
-下一次独立授权的受审发布中，保留终态回执并核对真实 Helm revision、迁移 Job 数、两个入口及各阶段耗时。
+生产首验已完成。后续普通全量发布通过终态回执记录实际 revision、验收结果和各阶段耗时。

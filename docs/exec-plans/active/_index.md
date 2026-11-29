@@ -9,7 +9,8 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
-| [`optimize-truenas-k3s-deployment`](optimize-truenas-k3s-deployment.md) | Codex | 本地实施与验收完成（9/9） | 2026-11-29 |
+| [`deploy-release-optimization-20261129`](deploy-release-optimization-20261129.md) | Codex | 已发布至 revision 171，现场验收通过 | 2026-11-29 |
+| [`optimize-truenas-k3s-deployment`](optimize-truenas-k3s-deployment.md) | Codex | 生产首验通过，OpenSpec 已归档（9/9） | 2026-11-29 |
 | [`fix-trading-pnl-screenshot-settlement`](fix-trading-pnl-screenshot-settlement.md) | Codex | 本地实施和验证完成，OpenSpec 已归档（9/9） | 2026-11-29 |
 | [`deploy-trading-screenshot-recognition-20261129`](deploy-trading-screenshot-recognition-20261129.md) | Codex | 生产发布与现场验收完成 | 2026-11-29 |
 | [`improve-trading-pnl-screenshot-recognition`](improve-trading-pnl-screenshot-recognition.md) | Codex | 本地验收完成，OpenSpec 已归档（11/11） | 2026-11-29 |
