@@ -28,9 +28,9 @@
 
 ## Remaining Gaps
 
-- 真实个人截图的准确率尚未测量。生产迁移和部署未执行。
+- 真实个人截图的准确率尚未测量。
 - 未运行全仓 pytest。现有采集装配对象身份断言失败，详见完成证据。
 
 ## Next Step
 
-生产发布按运行手册中的截图识别迁移、回退和验收步骤执行。
+生产已迁移到 `0012_pnl_recognition`，现场验收见[发布记录](deploy-trading-screenshot-recognition-20261129.md)。

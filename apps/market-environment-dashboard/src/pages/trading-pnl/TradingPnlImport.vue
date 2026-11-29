@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Upload } from 'lucide-vue-next'
-import { LEDGER_API, LedgerError, calculationQuery, calculationRequest, errorMessage, issueLabel, ledgerRequest, statusLabel,
+import { LEDGER_API, LedgerError, amount, calculationQuery, calculationRequest, errorMessage, issueLabel, ledgerRequest, statusLabel,
   type CalculationResult, type Decision, type Draft, type DraftRow, type ImportResult, type TradeFields } from '../../trading-pnl'
 import TradeFieldsForm from './TradeFields.vue'
 import './trading-pnl.css'
@@ -15,6 +15,7 @@ const returnQuery = computed(() => ({ ...calculationQuery(route.query), month: m
 const files = ref<File[]>([])
 const draft = ref<Draft | null>(null)
 const decisions = ref<Record<string, Decision | ''>>({})
+const lostSelections = ref<string[]>([])
 const editedNames = new Set<string>()
 const reviewed = ref(false)
 const busy = ref(false)
@@ -38,8 +39,8 @@ const resultLocation = computed(() => {
 const imageRatios = ref<Record<string, number>>({})
 const rows = computed(() => draft.value?.images.flatMap(image => image.rows) ?? [])
 const selected = computed(() => rows.value.filter(row => decisions.value[key(row)]))
-const ready = computed(() => reviewed.value && selected.value.length > 0 && selected.value.every(row =>
-  decisions.value[key(row)] === 'skip' || (!row.issues.length && !row.blocked && (!row.matches.length || decisions.value[key(row)] === 'keep-distinct'))))
+const selectedBlockers = computed(() => selected.value.filter(row => !canSubmit(row, decisions.value[key(row)])))
+const ready = computed(() => reviewed.value && selected.value.length > 0 && selectedBlockers.value.length === 0)
 let requestKey: string | null = null
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
@@ -103,6 +104,24 @@ async function calculate(): Promise<void> {
 
 function key(row: DraftRow): string { return `${row.digest}:${row.row_number}` }
 
+function canSubmit(row: DraftRow, choice: Decision | '' | undefined): boolean {
+  return choice === 'skip' || (!row.issues.length && !row.blocked &&
+    (choice === 'keep-distinct' ? row.matches.length > 0 : choice === 'add' && row.matches.length === 0))
+}
+
+function rowLabel(row: DraftRow): string {
+  const image = draft.value?.images.findIndex(item => item.digest === row.digest) ?? -1
+  return `截图 ${image + 1} 第 ${row.row_number + 1} 条`
+}
+
+function matchSignature(row: DraftRow): string {
+  return JSON.stringify(row.matches.map(match => JSON.stringify(match)).sort())
+}
+
+function blockerLabel(row: DraftRow): string {
+  return row.issues[0] ?? (row.blocked ? '已入账或编号冲突，请核对或跳过' : '请重新选择如何处理重复记录')
+}
+
 function imageRatio(digest: string, event: Event): void {
   const image = event.target as HTMLImageElement
   if (image.naturalHeight) imageRatios.value[digest] = image.naturalWidth / image.naturalHeight
@@ -143,6 +162,7 @@ async function upload(): Promise<void> {
     draft.value = await ledgerRequest<Draft>('/drafts', form)
     requestKey = null
     decisions.value = {}
+    lostSelections.value = []
     editedNames.clear()
     reviewed.value = true
     result.value = null
@@ -160,12 +180,25 @@ function values(row: DraftRow) {
 
 async function refreshPreview(): Promise<void> {
   if (!draft.value) return
+  const previous = new Map(rows.value.map(row => [key(row), row]))
   draft.value = await ledgerRequest<Draft>(`/drafts/${draft.value.id}/preview`, {
     rows: rows.value.map(row => ({ ...values(row), name_edited: editedNames.has(key(row)) })),
   })
   reviewed.value = true
   requestKey = null
-  decisions.value = Object.fromEntries(rows.value.filter(row => decisions.value[key(row)] === 'skip').map(row => [key(row), 'skip']))
+  const next: typeof decisions.value = {}
+  lostSelections.value = []
+  for (const row of rows.value) {
+    const choice = decisions.value[key(row)]
+    if (!choice) continue
+    const before = previous.get(key(row))
+    if (choice === 'skip' || (before && canSubmit(row, choice) && matchSignature(before) === matchSignature(row))) {
+      next[key(row)] = choice
+    } else {
+      lostSelections.value.push(`${rowLabel(row)} · ${blockerLabel(row)}`)
+    }
+  }
+  decisions.value = next
 }
 
 function chooseClearRows(): void {
@@ -289,7 +322,9 @@ function nameReviewLabel(review: NonNullable<DraftRow['name_review']>): string {
             </div>
             <p class="pnl-raw">{{ row.raw }}</p>
           </details>
-          <TradeFieldsForm :model-value="row.fields" @update:model-value="edit(row, $event)" />
+          <p v-if="row.screenshot_amount != null" class="pnl-muted">原图金额 {{ amount(row.screenshot_amount) }}</p>
+          <TradeFieldsForm :model-value="row.fields" :screenshot-amount="row.screenshot_amount" @update:model-value="edit(row, $event)" />
+          <p v-if="reviewed && row.settlement_fee != null">费用合计 {{ amount(row.settlement_fee) }}</p>
           <p v-if="row.name_review && reviewed" :class="row.name_review.status === 'verified' ? 'pnl-muted' : 'pnl-review-needed'">
             {{ nameReviewLabel(row.name_review) }}
             <span v-if="row.name_review.as_of"> · 同花顺成分快照 {{ row.name_review.as_of }}</span>
@@ -317,6 +352,11 @@ function nameReviewLabel(review: NonNullable<DraftRow['name_review']>): string {
         <button class="pnl-button" type="button" :disabled="busy || !reviewed" @click="chooseClearRows">选择无疑问记录</button>
         <button class="pnl-button pnl-primary" type="button" :disabled="busy || !ready" @click="confirm">确认本批 {{ selected.length }} 条选择</button>
         <p v-if="!reviewed" class="pnl-muted">字段有修改，请重新核对后提交。</p>
+        <p v-else-if="!selected.length" class="pnl-muted">请在核对通过的记录中选择「确认入账」，或选择「跳过」。</p>
+        <ul v-if="reviewed && (selectedBlockers.length || lostSelections.length)" class="pnl-issues pnl-confirm-issues" role="status">
+          <li v-for="row in selectedBlockers" :key="key(row)">{{ rowLabel(row) }} · {{ blockerLabel(row) }}</li>
+          <li v-for="reason in lostSelections" :key="reason">{{ reason }}</li>
+        </ul>
       </div>
     </template>
   </section>

@@ -86,6 +86,43 @@ def synthetic_image(labels=SYNTHETIC_LABELS, *, height=770, font_size=31) -> byt
     return output.getvalue()
 
 
+@pytest.mark.parametrize(("side", "settled", "split", "unallocated"), [
+    ("buy", "9820.12", {}, "5.12"),
+    ("sell", "9808.70", {"commission": "5.00"}, "1.30"),
+    ("sell", "9808.70", {"commission": "5.00", "other_fees": "1.30"}, "0"),
+    ("buy", "9815.00", {}, "0"),
+])
+def test_settlement_is_applied_once(side, settled, split, unallocated):
+    record = trade(side=side, amount=None, settlement_amount=settled, settlement_source="user-confirmed", **split)
+    executions, issues = aggregate_executions([record])
+    assert not issues and len(executions) == 1
+    assert record.amount == Decimal("9815")
+    assert executions[0].cash_amount == Decimal(settled)
+    assert executions[0].unallocated_fees == Decimal(unallocated)
+    assert executions[0].fee_source == "settlement" and not executions[0].fees_pending
+
+
+def test_settlement_rejects_conflicts_and_incomplete_cumulative_evidence():
+    with pytest.raises(ValidationError, match="费用分项"):
+        trade(settlement_amount="9820.12", settlement_source="user-confirmed", commission="5.00", other_fees="1.00")
+    with pytest.raises(ValidationError, match="买卖方向"):
+        trade(side="sell", settlement_amount="9820.12", settlement_source="user-confirmed")
+    with pytest.raises(ValidationError, match="金额口径"):
+        trade(settlement_amount="9820.12")
+    with pytest.raises(ValidationError, match="成交额"):
+        trade(amount=None, order_id="order", cumulative=True, settlement_amount="9820.12", settlement_source="user-confirmed")
+
+    fill = trade(order_id="order", settlement_amount="9820.12", settlement_source="user-confirmed")
+    summary = trade(order_id="order", cumulative=True, status="canceled",
+                    settlement_amount="9820.12", settlement_source="user-confirmed")
+    (execution,), issues = aggregate_executions([fill, summary])
+    assert not issues and not execution.fees_pending and execution.cash_amount == Decimal("9820.12")
+    disagreeing = summary.model_copy(update={"settlement_amount": Decimal("9821.00")})
+    assert aggregate_executions([fill, disagreeing])[0][0].fees_pending
+    broad = trade(order_id="order", cumulative=True, filled_quantity=200, amount="19630.00")
+    assert aggregate_executions([fill, broad])[0][0].fees_pending
+
+
 def test_calendar_and_prices_require_exact_date_evidence():
     calendar = LocalSessions({
         PREVIOUS: SimpleNamespace(actual_as_of=PREVIOUS, previous_as_of=None, is_session=True),
@@ -452,6 +489,70 @@ def test_account_overview_uses_latest_date_and_independent_evidence(ledger_db):
 
 def cover(client, day, revision, kind="complete", end=None):
     return post(client, "/coverage", {"start": day, "end": end or day, "revision": revision, "kind": kind})["revision"]
+
+
+def test_settlement_screenshot_preview_and_confirm_with_isolated_postgres(ledger_db):
+    from concurrent.futures import ThreadPoolExecutor
+
+    executable = os.environ.get("TRADING_PNL_TEST_TESSERACT")
+    labels = [
+        (26, 25, "2026年01月"),
+        (26, 92, "模拟买入"), (250, 92, "样本股票"), (560, 92, "100股"), (705, 92, "结算金额1835.02"),
+        (26, 132, "01-21"), (250, 132, CODE), (560, 132, "18.30"), (735, 132, "全部成交"),
+        (26, 196, "模拟卖出"), (250, 196, "样本股票"), (560, 196, "100股"), (705, 196, "结算金额"),
+        (26, 236, "01-22"), (250, 236, CODE), (560, 236, "20.50"), (735, 236, "全部成交"),
+        (26, 300, "模拟卖出"), (250, 300, "样本股票"), (560, 300, "100股"),
+        (26, 340, "01-22"), (250, 340, CODE), (560, 340, "20.40"), (735, 340, "全部撤单"),
+    ]
+    def parse_fixture(blob):
+        rows, hints = parse_trade_rows([Word(x, y, 25 * len(label), 25, label) for x, y, label in labels], 920, 405)
+        return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, hints)
+
+    client = ledger_client(ledger_db, ScreenshotRecognizer(executable) if executable else parse_fixture, settled=date(2026, 1, 22))
+    set_up(client)
+    blob = synthetic_image(labels, height=405, font_size=25) if executable else b"settlement-fixture"
+    draft = upload(client, blob)
+    draft_path = f'/drafts/{draft["id"]}'
+    buy, sell, canceled = draft["images"][0]["rows"]
+    assert buy["fields"]["amount"] == "1830.00" and buy["settlement_fee"] == "5.02"
+    assert buy["screenshot_amount"] == "1835.02" and not buy["issues"]
+    assert sell["fields"]["settlement_amount"] is None and sell["issues"]
+    assert canceled["fields"]["filled_quantity"] == 0 and canceled["fields"]["status"] == "canceled"
+    buy["fields"]["date"] = "2026-01-21"
+    sell["fields"]["side"] = "sell"
+    sell["fields"]["settlement_amount"] = "2043.97"
+    canceled["fields"]["side"] = "sell"
+    review = post(client, f"{draft_path}/preview", {"rows": [
+        {"digest": row["digest"], "row_number": row["row_number"], "fields": row["fields"]} for row in (buy, sell, canceled)
+    ]})
+    assert review["images"][0]["rows"][1]["settlement_fee"] == "6.03"
+    assert get(client, "/days/2026-01-21")["trades"] == []
+    payload = confirmation(review, key="settlement_confirmation")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(post, client, f"{draft_path}/confirm", payload) for _ in range(2)]
+        first, replay = [future.result(timeout=10) for future in futures]
+    assert first == replay and len(first["saved"]) == 3
+    assert all(row["blocked"] for row in upload(client, blob)["images"][0]["rows"])
+
+    revision = post(client, "/evidence", {"valuations": [
+        valuation("2026-01-21", "20.00"), valuation("2026-01-22", None),
+    ]})["revision"]
+    cover(client, "2026-01-21", revision, end="2026-01-22")
+    bought = get(client, "/days/2026-01-21")
+    sold = get(client, "/days/2026-01-22")
+    assert bought["components"]["buy_cost"] == "1835.02"
+    assert sold["components"]["sell_proceeds"] == "2043.97"
+    assert sold["executions"][0]["unallocated_fees"] == "6.03"
+    assert get(client, "/months/2026-01")["account_summary"]["total_pnl"]["amount"] == "208.95"
+    record = next(row for row in sold["trades"] if row["status"] == "filled")
+    assert record["settlement_source"] == "user-confirmed"
+    edited = trade(date="2026-01-22", side="sell", price="20.50", amount=None,
+                   settlement_amount="2044.00", settlement_source="user-confirmed").model_dump(mode="json")
+    post(client, f'/trades/{record["id"]}/correction', {"revision": record["revision"], "trade": edited})
+    assert get(client, "/days/2026-01-22")["components"]["sell_proceeds"] == "2044.00"
+    with ledger_db.connect() as connection:
+        audit = connection.execute(text("SELECT data FROM trading_pnl_audit WHERE data->>'kind'='confirm'")).scalar_one()
+    assert audit["decisions"][0]["fields"]["settlement_amount"] == "1835.02"
 
 
 def test_http_import_value_and_rebuild_with_isolated_postgres(ledger_db):

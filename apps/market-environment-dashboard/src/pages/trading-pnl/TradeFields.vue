@@ -2,6 +2,7 @@
 import { statusLabel, type TradeFields } from '../../trading-pnl'
 
 const fields = defineModel<TradeFields>({ required: true })
+const props = defineProps<{ screenshotAmount?: string | null }>()
 
 const mainInputs = [
   { key: 'date', label: '交易日期', type: 'date' },
@@ -9,7 +10,6 @@ const mainInputs = [
   { key: 'name', label: '证券名称', type: 'text' },
   { key: 'filled_quantity', label: '实际成交股数', type: 'number', step: '1' },
   { key: 'price', label: '成交单价', type: 'number', step: '0.000001' },
-  { key: 'amount', label: '成交额', type: 'number', step: '0.01' },
 ]
 const reviewInputs = [
   { key: 'ordered_quantity', label: '委托股数', type: 'number', step: '1' },
@@ -29,7 +29,20 @@ function update(key: string, event: Event): void {
   const target = event.target as HTMLInputElement
   const value = key === 'security' ? target.value.toUpperCase().trim() : target.value
   const empty = ['date', 'security', 'name', 'side', 'status'].includes(key) ? '' : null
-  fields.value = { ...fields.value, [key]: target.type === 'checkbox' ? target.checked : value || empty }
+  const next = { ...fields.value, [key]: target.type === 'checkbox' ? target.checked : value || empty }
+  if (key === 'settlement_amount') next.settlement_source = 'user-confirmed'
+  if (next.settlement_source && !next.cumulative && ['price', 'filled_quantity', 'cumulative'].includes(key)) next.amount = null
+  fields.value = next
+}
+
+function setAmountBasis(event: Event): void {
+  const settlement = (event.target as HTMLSelectElement).value === 'settlement'
+  fields.value = {
+    ...fields.value,
+    settlement_source: settlement ? 'user-confirmed' : null,
+    settlement_amount: settlement ? props.screenshotAmount ?? null : null,
+    amount: null,
+  }
 }
 </script>
 
@@ -50,6 +63,19 @@ function update(key: string, event: Event): void {
         <option value="">待核对</option>
         <option v-for="status in ['filled', 'partial', 'pending', 'canceled']" :key="status" :value="status">{{ statusLabel(status) }}</option>
       </select>
+    </label>
+    <label v-if="Number(fields.filled_quantity) > 0 || fields.settlement_source">原图金额口径
+      <select name="amount_basis" :value="fields.settlement_source ? 'settlement' : 'gross'" @change="setAmountBasis">
+        <option value="gross">未扣费成交额</option>
+        <option value="settlement">结算金额</option>
+      </select>
+    </label>
+    <label>未扣费成交额
+      <input name="amount" type="number" step="0.01" min="0" :value="read('amount')"
+        :readonly="!!fields.settlement_source && !fields.cumulative" @input="update('amount', $event)" />
+    </label>
+    <label v-if="fields.settlement_source">结算金额
+      <input name="settlement_amount" type="number" step="0.01" min="0" :value="read('settlement_amount')" @input="update('settlement_amount', $event)" />
     </label>
   </div>
   <details class="pnl-trade-extra">

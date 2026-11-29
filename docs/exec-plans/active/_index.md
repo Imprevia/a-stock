@@ -9,8 +9,13 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`fix-trading-pnl-screenshot-settlement`](fix-trading-pnl-screenshot-settlement.md) | Codex | 本地实施和验证完成，OpenSpec 已归档（9/9） | 2026-11-29 |
+| [`deploy-trading-screenshot-recognition-20261129`](deploy-trading-screenshot-recognition-20261129.md) | Codex | 生产发布与现场验收完成 | 2026-11-29 |
 | [`improve-trading-pnl-screenshot-recognition`](improve-trading-pnl-screenshot-recognition.md) | Codex | 本地验收完成，OpenSpec 已归档（11/11） | 2026-11-29 |
+| [`fix-trading-screenshot-upload-413`](fix-trading-screenshot-upload-413.md) | Codex | 隔离验证通过，待管理员安装 | 2026-11-28 |
+| [`deploy-scheduled-trading-pnl-20261128`](deploy-scheduled-trading-pnl-20261128.md) | Codex | 生产发布与只读验收完成 | 2026-11-28 |
 | [`add-scheduled-trading-pnl`](add-scheduled-trading-pnl.md) | Codex | 本地实现与验证完成（9/9，OpenSpec 已归档） | 2026-11-28 |
+| `fix-legacy-pnl-replay` | Codex | 本地验证通过，待生产补证 | 2026-11-28 |
 | `deploy-trading-pnl-calculation-20261128` | Codex | completed-with-production-write | 2026-11-28 |
 | `calculate-pnl-after-trade-import` | Codex | 本地完成（11/11，OpenSpec 已归档） | 2026-11-28 |
 | `fix-trading-pnl-fuyao-history` | Codex | completed-with-production-write（7/7，OpenSpec 已归档） | 2026-11-28 |

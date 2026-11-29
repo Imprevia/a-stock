@@ -23,6 +23,7 @@ DAY = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})(?!\d)")
 SECURITY = re.compile(r"(?<!\d)(\d{6})\.(SH|SZ|BJ)(?![A-Za-z])", re.I)
 SHARES = re.compile(r"(\d+(?:,\d{3})*)(?:/(\d+(?:,\d{3})*))?股")
 NUMBER = re.compile(r"^[￥¥]?(\d+(?:,\d{3})*(?:\.\d{1,6})?)$")
+SETTLEMENT_LABEL = re.compile(r"^(?:成交)?结算金额[:：]?|(?:成交)?结算金额$")
 STATUSES = (
     ("部成部撤", "canceled"), ("部分撤单", "canceled"), ("撤单", "canceled"),
     ("已撤", "canceled"), ("部分成交", "partial"), ("未成交", "pending"),
@@ -195,6 +196,13 @@ def _fields(
     }
     if status == "filled" and ordered is not None:
         values["filled_quantity"] = ordered if quantity == ordered else None
+    if status_text is not None and filled != 0:
+        amount_text = _join([word for word in top if word.left >= width * 0.76])
+        settlement_text, labels = SETTLEMENT_LABEL.subn("", amount_text)
+        if labels:
+            amount = NUMBER.fullmatch(settlement_text)
+            values.update(amount=None, settlement_amount=amount[1].replace(",", "") if amount else None,
+                          settlement_source="screenshot-layout")
     if filled == 0:
         values.update(price=None, amount=None)
     return values

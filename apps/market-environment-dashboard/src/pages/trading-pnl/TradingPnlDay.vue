@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ArrowLeft } from 'lucide-vue-next'
-import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, ledgerRequest, statusLabel, type LedgerDay, type LedgerRecord, type TradeFields } from '../../trading-pnl'
+import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, ledgerRequest, recordedTradeLabel, statusLabel, type LedgerDay, type LedgerRecord, type TradeFields } from '../../trading-pnl'
 import CalculationRange from './CalculationRange.vue'
 import TradeFieldsForm from './TradeFields.vue'
 import './trading-pnl.css'
@@ -28,6 +28,9 @@ const components = [
   ['buy_cost', '含费买入支出'], ['sell_proceeds', '净卖出收入'], ['commission', '佣金合计'],
   ['other_fees', '其他费用合计'], ['cash_adjustment', '应计现金调整'],
 ]
+const displayedComponents = computed(() => Number(day.value?.components?.unallocated_fees) > 0
+  ? [...components, ['unallocated_fees', '未拆分费用']]
+  : components)
 let requestNumber = 0
 
 async function load(after = 0): Promise<void> {
@@ -118,6 +121,7 @@ watch(date, () => { day.value = null; editing.value = null; void load() }, { imm
           {{ dayPnlLabel(day) }}
         </h2>
         <p v-if="day.status === 'estimated'" class="pnl-muted">估算按已入账记录推算，相关交易流水待确认。</p>
+        <p v-if="recordedTradeLabel(day)" class="pnl-muted">{{ recordedTradeLabel(day) }}</p>
         <p v-if="day.previous_date" class="pnl-muted">上一交易日 {{ day.previous_date }}</p>
         <ul v-if="dayIssueLabels(day).length" class="pnl-issues">
           <li v-for="issue in dayIssueLabels(day)" :key="issue">{{ issue }}</li>
@@ -131,12 +135,16 @@ watch(date, () => { day.value = null; editing.value = null; void load() }, { imm
           查看 {{ day.blocking_holdings_date }} 持仓缺项
         </RouterLink>
         <dl v-if="day.components" class="pnl-metrics">
-          <div v-for="[key, label] in components" :key="key"><dt>{{ label }}</dt><dd>{{ amount(day.components[key]) }}</dd></div>
+          <div v-for="[key, label] in displayedComponents" :key="key">
+            <dt>{{ label }}</dt>
+            <dd>{{ Number(day.components.unallocated_fees) > 0 && (key === 'commission' || key === 'other_fees')
+              ? `已拆分 ${amount(day.components[key])}` : amount(day.components[key]) }}</dd>
+          </div>
         </dl>
         <p v-if="day.coverage" class="pnl-muted">{{ day.coverage === 'no-trades' ? '已确认无成交' : '已确认流水完整' }}</p>
         <div v-if="day.status === 'insufficient' || day.status === 'ok' || day.status === 'estimated'" class="pnl-inline">
           <button class="pnl-button" type="button" :disabled="saving || day.coverage === 'complete'" @click="setCoverage('complete')">确认当日流水已录全</button>
-          <button class="pnl-button" type="button" :disabled="saving || day.coverage === 'no-trades' || day.trades.some(row => Number(row.filled_quantity) > 0)" @click="setCoverage('no-trades')">确认无成交</button>
+          <button class="pnl-button" type="button" :disabled="saving || day.coverage === 'no-trades' || (day.has_recorded_fills ?? day.trades.some(row => Number(row.filled_quantity) > 0))" @click="setCoverage('no-trades')">确认无成交</button>
         </div>
       </section>
       <section class="pnl-panel">
@@ -144,12 +152,13 @@ watch(date, () => { day.value = null; editing.value = null; void load() }, { imm
         <p v-if="!day.trades.length" class="pnl-muted">暂无已入账记录。</p>
         <div v-else class="pnl-table-wrap">
           <table class="pnl-table">
-            <thead><tr><th>证券</th><th>方向与状态</th><th>成交股数</th><th>单价</th><th>成交额</th><th>时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>证券</th><th>方向与状态</th><th>成交股数</th><th>单价</th><th>未扣费成交额</th><th>结算金额</th><th>时间</th><th>操作</th></tr></thead>
             <tbody><tr v-for="trade in day.trades" :key="trade.id">
               <td>{{ trade.name || trade.security }} <small>{{ trade.name ? trade.security : '' }}</small></td>
               <td>{{ trade.side === 'buy' ? '买入' : '卖出' }} · {{ statusLabel(String(trade.status)) }}</td>
               <td>{{ trade.filled_quantity }}</td><td>{{ trade.price ?? '—' }}</td>
-              <td>{{ amount(trade.amount == null ? null : String(trade.amount)) }}</td><td>{{ trade.time ?? '—' }}</td>
+              <td>{{ amount(trade.amount == null ? null : String(trade.amount)) }}</td>
+              <td>{{ amount(trade.settlement_amount == null ? null : String(trade.settlement_amount)) }}</td><td>{{ trade.time ?? '—' }}</td>
               <td><button type="button" class="pnl-button" @click="begin(trade)">更正</button></td>
             </tr></tbody>
           </table>
@@ -193,8 +202,17 @@ watch(date, () => { day.value = null; editing.value = null; void load() }, { imm
         <h3 v-if="day.executions.length">费用明细</h3>
         <ul v-if="day.executions.length" class="pnl-positions">
           <li v-for="(execution, index) in day.executions" :key="index">
-            {{ execution.security }} · {{ execution.side === 'buy' ? '买入' : '卖出' }} {{ execution.quantity }} 股 · 佣金 {{ amount(execution.commission) }}
-            <span class="pnl-muted">{{ execution.fee_source === 'confirmed' ? '已核费用' : '模拟佣金万分之 2.5，每笔最低 ¥5' }} · 其他费用 {{ amount(execution.other_fees) }}</span>
+            {{ execution.security }} · {{ execution.side === 'buy' ? '买入' : '卖出' }} {{ execution.quantity }} 股
+            <template v-if="execution.fee_source === 'settlement'">
+              <span class="pnl-muted">费用按结算差额核算</span>
+              <span v-if="Number(execution.unallocated_fees) > 0">未拆分费用 {{ amount(execution.unallocated_fees) }}</span>
+              <span v-if="Number(execution.commission) > 0 || !Number(execution.unallocated_fees)">已拆分佣金 {{ amount(execution.commission) }}</span>
+              <span v-if="Number(execution.other_fees) > 0 || !Number(execution.unallocated_fees)">已拆分其他费用 {{ amount(execution.other_fees) }}</span>
+            </template>
+            <template v-else>
+              · 佣金 {{ amount(execution.commission) }}
+              <span class="pnl-muted">{{ execution.fee_source === 'confirmed' ? '已核费用' : '模拟佣金万分之 2.5，每笔最低 ¥5' }} · 其他费用 {{ amount(execution.other_fees) }}</span>
+            </template>
           </li>
         </ul>
       </section>

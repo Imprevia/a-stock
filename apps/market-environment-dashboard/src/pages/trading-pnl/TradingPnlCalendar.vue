@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { CalendarDays, ChevronLeft, ChevronRight, Upload } from 'lucide-vue-next'
-import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, shanghaiDate, statusText, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
+import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, recordedTradeLabel, shanghaiDate, statusText, type DaySummary, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
 import CalculationRange from './CalculationRange.vue'
 import './trading-pnl.css'
 
@@ -20,6 +20,9 @@ const data = ref<LedgerMonth | null>(null)
 const openingCash = ref('')
 const netFunding = ref('')
 const account = computed(() => data.value?.account_summary)
+const monthBlocker = computed(() => data.value?.month === month.value
+  ? data.value?.days.find(day => day.status === 'insufficient' && day.blocking_holdings_date)
+  : undefined)
 const metrics = [
   { key: 'total_assets', label: '总资产' },
   { key: 'market_value', label: '持股市值' },
@@ -45,6 +48,10 @@ const weekdays = ['一', '二', '三', '四', '五', '六', '日']
 const offset = computed(() => (new Date(`${month.value}-01T00:00:00Z`).getUTCDay() + 6) % 7)
 const label = computed(() => month.value.replace('-', ' 年 ') + ' 月')
 let requestNumber = 0
+
+function tileLabel(day: DaySummary): string {
+  return [`${day.date} ${dayPnlLabel(day)}`, recordedTradeLabel(day)].filter(Boolean).join(' · ')
+}
 
 const marketBounds = computed(() => {
   if (!data.value?.opening_date || data.value.month !== month.value) return null
@@ -236,6 +243,12 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
             </dd>
           </div>
         </dl>
+        <p v-if="account.holdings_gap" class="pnl-muted">
+          <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: account.holdings_gap.date }, query: resultQuery }">
+            查看 {{ account.holdings_gap.date }} 证据缺项
+          </RouterLink>
+          <span> · {{ account.holdings_gap.issues.map(issueLabel).join('，') }}</span>
+        </p>
         <details v-if="data?.opening_date">
           <summary>确认资金</summary>
           <form class="pnl-form" @submit.prevent="confirmFunding">
@@ -259,17 +272,24 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
         <span v-for="position in offset" :key="`offset-${position}`" aria-hidden="true" />
         <RouterLink v-for="day in data.days" :key="day.date" class="pnl-day-tile"
           :class="{ 'pnl-closed': day.status === 'closed', 'pnl-today': day.date === shanghaiDate() }"
-          :aria-label="`${day.date} ${dayPnlLabel(day)}`"
-          :title="dayIssueLabels(day).join('，')"
+          :aria-label="tileLabel(day)"
+          :title="[recordedTradeLabel(day), ...dayIssueLabels(day)].filter(Boolean).join('，')"
           :to="{ name: 'trading-pnl-day', params: { date: day.date }, query: resultQuery }">
           <span>{{ Number(day.date.slice(-2)) }}</span>
           <span v-if="day.status === 'estimated'" class="pnl-day-state">估算</span>
           <span v-if="dayPnl(day) !== null" class="pnl-day-amount"
             :class="{ 'pnl-positive': Number(dayPnl(day)) > 0, 'pnl-negative': Number(dayPnl(day)) < 0 }">{{ currency(dayPnl(day)) }}</span>
           <span v-else-if="day.status !== 'estimated'" class="pnl-day-state">{{ statusText[day.status] }}</span>
+          <span v-if="recordedTradeLabel(day)" class="pnl-day-state">{{ day.has_recorded_fills ? '有成交' : '零笔成交' }}</span>
         </RouterLink>
       </div>
-      <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated')" class="pnl-muted">估算按已入账记录推算，相关交易流水待确认。</p>
+      <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated')" class="pnl-muted">估算按已入账记录推算。无已入账成交时按零笔成交估算，交易流水待确认。</p>
+      <p v-if="monthBlocker?.blocking_holdings_date && monthBlocker.blocking_holdings_date !== account?.holdings_gap?.date" class="pnl-muted">
+        <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: monthBlocker.blocking_holdings_date }, query: resultQuery }">
+          查看 {{ monthBlocker.blocking_holdings_date }} 持仓缺项
+        </RouterLink>
+        <span> · {{ monthBlocker.blocking_holdings_issues?.map(issueLabel).join('，') }}</span>
+      </p>
       <p v-if="data?.opening_date" class="pnl-muted">期初 {{ data.opening_date }} 收盘</p>
     </div>
     <section v-if="data?.opening_date" class="pnl-panel">

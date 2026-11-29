@@ -8,6 +8,7 @@ export interface DaySummary {
   pnl: string | null
   estimated_pnl?: string | null
   issues: string[]
+  has_recorded_fills?: boolean
   blocking_coverage_date?: string | null
   blocking_holdings_date?: string | null
   blocking_holdings_issues?: string[]
@@ -84,6 +85,7 @@ export interface AccountSummary {
   total_assets: AccountMetric
   market_value: AccountMetric
   total_pnl: AccountMetric
+  holdings_gap?: { date: string; issues: string[] } | null
 }
 
 export interface MarketBackfillResult {
@@ -110,7 +112,7 @@ export interface LedgerDay extends DaySummary {
   closing: Position[]
   available_closes: { security: string; close: string; source: string }[]
   components: Record<string, string | null> | null
-  executions: { security: string; side: string; quantity: number; commission: string; other_fees: string; fee_source: string }[]
+  executions: { security: string; side: string; quantity: number; commission: string; other_fees: string; unallocated_fees?: string; fee_source: string }[]
   actions: { security: string; share_delta: number; cash_adjustment: string; source: string }[]
   trades: LedgerRecord[]
   next_after: number | null
@@ -126,6 +128,8 @@ export interface DraftRow {
   region: [number, number]
   issues: string[]
   blocked: boolean
+  screenshot_amount?: string | null
+  settlement_fee?: string | null
   name_review?: {
     status: 'verified' | 'differs' | 'missing' | 'conflict' | 'identity-needed'
     ocr_name: string
@@ -133,7 +137,7 @@ export interface DraftRow {
     as_of?: string
     sources?: string[]
   }
-  matches: { kind: string; id?: number; row_number?: number; fields: TradeFields }[]
+  matches: { kind: string; id?: number; digest?: string; row_number?: number; fields: TradeFields }[]
 }
 
 export interface Draft {
@@ -235,6 +239,12 @@ export function dayIssueLabels(day: DaySummary): string[] {
     }
   }
   return [...new Set(issues)]
+}
+
+export function recordedTradeLabel(day: DaySummary): string | null {
+  if (day.status === 'estimated' && day.has_recorded_fills === false) return '无已入账成交，按零笔成交估算'
+  if (day.status === 'insufficient' && day.has_recorded_fills) return '有已入账成交'
+  return null
 }
 
 export const statusText: Record<LedgerStatus, string> = {

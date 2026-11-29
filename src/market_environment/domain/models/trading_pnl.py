@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import date, time as TradeTime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
 
 from ...trading_sessions import validate_actual_session_date
 
@@ -42,7 +42,10 @@ class Trade(LedgerInput):
     filled_quantity: Shares
     ordered_quantity: Shares | None = None
     price: Price | None = None
-    amount: Money | None = None
+    cumulative: bool = False
+    settlement_amount: Money | None = None
+    settlement_source: Literal["screenshot-layout", "user-confirmed"] | None = None
+    amount: Money | None = Field(default=None, validate_default=True)
     commission: Money | None = None
     other_fees: Money | None = None
     fees_pending: bool = False
@@ -50,7 +53,21 @@ class Trade(LedgerInput):
     order_id: Reference | None = None
     trade_id: Reference | None = None
     event_id: Reference | None = None
-    cumulative: bool = False
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def fill_gross_amount(cls, value, info: ValidationInfo):
+        fields = info.data
+        price, quantity = fields.get("price"), fields.get("filled_quantity")
+        if value is None and fields.get("settlement_amount") is not None and price and quantity and not fields.get("cumulative"):
+            return (price * quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return value
+
+    @property
+    def settlement_fee(self) -> Decimal | None:
+        if self.settlement_amount is None or not self.filled_quantity or self.amount is None:
+            return None
+        return self.settlement_amount - self.amount if self.side == "buy" else self.amount - self.settlement_amount
 
     @model_validator(mode="after")
     def check_consistency(self) -> Trade:
@@ -70,6 +87,8 @@ class Trade(LedgerInput):
             raise ValueError("累计成交需要同一委托的关联编号")
         if self.status in {"partial", "canceled"} and self.filled_quantity and not (self.order_id or self.trade_id):
             raise ValueError("请提供委托关联编号或独立成交编号")
+        if (self.settlement_source is None) != (self.settlement_amount is None):
+            raise ValueError("请补填结算金额并核对原图金额口径")
         if self.filled_quantity:
             if self.price is None or not self.amount:
                 raise ValueError("请核对成交价和成交额")
@@ -77,7 +96,13 @@ class Trade(LedgerInput):
             tolerance = Decimal("0.01") if not self.cumulative else Decimal("0.005") * self.filled_quantity
             if abs(self.price * self.filled_quantity - self.amount) > tolerance:
                 raise ValueError("请核对成交额、价格和实际成交股数")
-        elif any((self.amount, self.commission, self.other_fees)):
+            if (fee := self.settlement_fee) is not None:
+                if fee < 0:
+                    raise ValueError("结算金额与买卖方向不符，请核对成交额和原图金额")
+                supplied = (self.commission or Decimal(0)) + (self.other_fees or Decimal(0))
+                if supplied > fee or (self.commission is not None and self.other_fees is not None and supplied != fee):
+                    raise ValueError("费用分项与结算金额不符")
+        elif any((self.amount, self.commission, self.other_fees)) or self.settlement_amount is not None:
             raise ValueError("未成交委托的成交额和成交费用应为零")
         return self
 

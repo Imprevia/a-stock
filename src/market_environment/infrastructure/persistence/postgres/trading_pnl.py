@@ -18,6 +18,11 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _trade_json(trade: Trade) -> str:
+    exclude = {"settlement_amount", "settlement_source"} if trade.settlement_amount is None else None
+    return trade.model_dump_json(exclude=exclude)
+
+
 def trading_pnl_store(engine):
     @contextmanager
     def store(*, write: bool = False):
@@ -270,7 +275,7 @@ class PostgresTradingPnl:
         return self._write("""INSERT INTO trading_pnl_trades(trade_date, security, side, data, digest, row_number, strong_id, revision)
                            VALUES (:day, :security, :side, CAST(:data AS jsonb), :digest, :number, :identity, :revision)
                            RETURNING id""", day=trade.date, security=trade.security, side=trade.side,
-                           data=trade.model_dump_json(), digest=digest, number=number, identity=strong_id,
+                           data=_trade_json(trade), digest=digest, number=number, identity=strong_id,
                            revision=revision).scalar_one()
 
     def trade(self, identifier: int):
@@ -280,13 +285,18 @@ class PostgresTradingPnl:
         self._write("""UPDATE trading_pnl_trades SET trade_date=:day, security=:security, side=:side,
                     data=CAST(:data AS jsonb), strong_id=:identity, revision=:revision WHERE id=:id""",
                     id=identifier, day=trade.date, security=trade.security, side=trade.side,
-                    data=trade.model_dump_json(), identity=strong_id, revision=revision)
+                    data=_trade_json(trade), identity=strong_id, revision=revision)
 
     def trades(self, start: date, end: date, limit: int | None = None, after: int = 0):
         return self._all("""SELECT id, data, revision, digest, row_number FROM trading_pnl_trades
                          WHERE trade_date BETWEEN :start AND :end AND id > :after
                          ORDER BY trade_date, id LIMIT :limit""",
                          start=start, end=end, after=after, limit=limit)
+
+    def filled_trade_dates(self, start: date, end: date) -> set[date]:
+        return {row["trade_date"] for row in self._all(
+            """SELECT DISTINCT trade_date FROM trading_pnl_trades WHERE trade_date BETWEEN :start AND :end
+               AND CAST(data->>'filled_quantity' AS BIGINT) > 0""", start=start, end=end)}
 
     def coverage(self, start: date, end: date) -> dict[date, str]:
         return {row["as_of"]: row["kind"] for row in self._all(

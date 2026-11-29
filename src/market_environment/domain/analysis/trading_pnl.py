@@ -35,13 +35,50 @@ class Execution:
     fee_source: str
     fees_pending: bool
     order_id: str | None
+    unallocated_fees: Decimal = ZERO
+
+    @property
+    def cash_amount(self) -> Decimal:
+        fees = self.commission + self.other_fees + self.unallocated_fees
+        return self.gross + fees if self.side == "buy" else self.gross - fees
 
     def public(self) -> dict:
         return {
             "security": self.security, "side": self.side, "quantity": self.quantity,
             "gross": money(self.gross), "commission": money(self.commission), "other_fees": money(self.other_fees),
+            "unallocated_fees": money(self.unallocated_fees),
             "fee_source": self.fee_source, "fees_pending": self.fees_pending, "order_id": self.order_id,
         }
+
+
+def _settlement_fees(actual: list[Trade], latest: list[Trade], quantity: int) -> tuple[Decimal, Decimal, Decimal, bool] | None:
+    totals = {trade.settlement_fee for trade in latest if trade.settlement_fee is not None}
+    if not totals and all(trade.settlement_fee is None for trade in actual):
+        return None
+
+    actual_total = sum((
+        trade.settlement_fee if trade.settlement_fee is not None else (trade.commission or ZERO) + (trade.other_fees or ZERO)
+        for trade in actual
+    ), ZERO)
+    full_actual = quantity == sum(trade.filled_quantity for trade in actual)
+    actual_total_known = full_actual and all(trade.settlement_fee is not None or trade.commission is not None for trade in actual)
+    actual_commission = sum((trade.commission or ZERO for trade in actual), ZERO)
+    actual_other = sum((trade.other_fees or ZERO for trade in actual), ZERO)
+    summary_commissions = {trade.commission for trade in latest if trade.commission is not None}
+    summary_other = {trade.other_fees for trade in latest if trade.other_fees is not None}
+    commission = min(summary_commissions, default=actual_commission)
+    other = min(summary_other, default=actual_other)
+    summary_split = len(summary_commissions) == len(summary_other) == 1
+    total = min(totals) if totals else commission + other if summary_split else actual_total
+    pending = (
+        len(totals) > 1 or len(summary_commissions) > 1 or len(summary_other) > 1
+        or any(trade.fees_pending for trade in actual + latest)
+        or not (totals or summary_split or actual_total_known)
+        or commission < actual_commission or other < actual_other
+        or actual_total > total or actual_total_known and actual_total != total
+        or commission + other > total or summary_split and commission + other != total
+    )
+    return commission, other, max(total - commission - other, ZERO), pending
 
 
 def aggregate_executions(trades: list[Trade]) -> tuple[list[Execution], list[str]]:
@@ -57,6 +94,7 @@ def aggregate_executions(trades: list[Trade]) -> tuple[list[Execution], list[str
         if group[0].order_id and len(identities[group[0].order_id]) > 1:
             continue
         actual = [trade for trade in group if trade.filled_quantity and not trade.cumulative]
+        fills = actual
         snapshots = [trade for trade in group if trade.filled_quantity and trade.cumulative]
         quantity = sum(trade.filled_quantity for trade in actual)
         gross = sum((trade.amount for trade in actual), ZERO)
@@ -79,6 +117,14 @@ def aggregate_executions(trades: list[Trade]) -> tuple[list[Execution], list[str
         ordered = {trade.ordered_quantity for trade in group if trade.ordered_quantity is not None}
         if len(ordered) > 1 or ordered and quantity > min(ordered):
             issues.append(f"order-conflict:{group[0].order_id}")
+            continue
+        settlement = _settlement_fees(fills, latest, quantity)
+        if settlement is not None:
+            commission, other_fees, unallocated, fees_pending = settlement
+            executions.append(Execution(
+                security, side, quantity, gross, commission, other_fees, "settlement",
+                fees_pending, group[0].order_id, unallocated,
+            ))
             continue
         summary_commissions = {trade.commission for trade in latest if trade.commission is not None}
         summary_fees = {trade.other_fees for trade in latest if trade.other_fees is not None}

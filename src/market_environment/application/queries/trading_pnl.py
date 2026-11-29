@@ -55,6 +55,9 @@ class TradingPnlQueries:
         with self.store() as repo:
             state = repo.state()
             days = self.range_summary(repo, state, start, end)
+            filled_dates = repo.filled_trade_dates(start, end)
+            for day in days:
+                day["has_recorded_fills"] = day["date"] in filled_dates
             settled_through = self.settled_through()
             summary = self.account_summary(repo, state, min(self.today(), settled_through))
             return {"month": start.strftime("%Y-%m"), "days": days, "revision": state["revision"],
@@ -75,15 +78,16 @@ class TradingPnlQueries:
         latest_verified = all(calendar.closed(day) for day in day_range(target + timedelta(days=1), cutoff))
         positions = state["opening_positions"]
         rows = {row["as_of"]: row["data"] for row in repo.days(opening + timedelta(days=1), target)} if target > opening else {}
-        closing = positions if target == opening else (rows.get(target) or {}).get("closing")
+        target_row = rows.get(target) or {}
+        closing = positions if target == opening else target_row.get("closing")
         endpoints = {opening: {"opening": {}, "closing": positions, "previous_date": None},
                      target: {"opening": {}, "closing": closing, "previous_date": None}}
         prices = self._prices(repo, endpoints, opening, target)
         initial, _, initial_issues = value_positions(opening, positions, prices)
         market_value, _, holding_issues = value_positions(target, closing, prices) if closing is not None else (
-            None, [], (rows.get(target) or {}).get("issues") or ["prior-holdings-unconfirmed"])
+            None, [], target_row.get("issues") or ["prior-holdings-unconfirmed"])
         estimate_start, estimate_end = repo.calculation_start(), repo.calculation_horizon()
-        coverage_gap = (rows.get(target) or {}).get("coverage_gap_date")
+        coverage_gap = target_row.get("coverage_gap_date")
         estimated = (
             coverage_gap is not None and estimate_start is not None
             and estimate_end is not None and estimate_start <= target <= estimate_end
@@ -104,6 +108,19 @@ class TradingPnlQueries:
         assets = None if asset_issues or market_value is None else market_value + cash_change + opening_cash + net_funding
         pnl_issues = [*holding_issues, *flow_issues, *initial_issues]
         pnl = None if pnl_issues or market_value is None or initial is None else market_value - initial + cash_change
+        blocker = self._holdings_gap(target_row, repo.action_issue)
+        if blocker is None and closing is None:
+            for day, row in rows.items():
+                issues = [issue for issue in row["issues"] if issue.partition(":")[0] in (
+                    "missing-actions", "negative-position", "order-conflict", "calendar-missing",
+                )]
+                if issues:
+                    blocker = {"date": day, "issues": self._describe_issues(day, issues, repo.action_issue)}
+                    break
+        if blocker is None:
+            close_issues = [issue for issue in holding_issues if issue.startswith("missing-close:")]
+            if close_issues:
+                blocker = {"date": target, "issues": close_issues}
         return {
             "as_of": target, "latest_verified": latest_verified,
             "opening_cash": money(opening_cash) if opening_cash is not None else None,
@@ -111,6 +128,7 @@ class TradingPnlQueries:
             "total_assets": self._account_metric(assets, asset_issues, estimated),
             "market_value": self._account_metric(market_value, holding_issues, estimated),
             "total_pnl": self._account_metric(pnl, pnl_issues, estimated),
+            "holdings_gap": blocker,
         }
 
     @staticmethod
@@ -177,6 +195,7 @@ class TradingPnlQueries:
                 for row in records[:limit]
             ]
             result["next_after"] = records[limit - 1]["id"] if len(records) > limit else None
+            result["has_recorded_fills"] = day in repo.filled_trade_dates(day, day)
             return {**result, "revision": state["revision"], "coverage": repo.coverage(day, day).get(day)}
 
     def _value(self, day, state, calendar, row, prices, estimate_range=(None, None), action_issue=None) -> dict:
@@ -208,10 +227,9 @@ class TradingPnlQueries:
                 issues.append("coverage-unconfirmed")
             if not can_estimate and coverage_gap < day and "prior-holdings-unconfirmed" not in issues:
                 issues.append("prior-holdings-unconfirmed")
-        if blocking_day := row.get("blocking_holdings_date"):
-            blocking_day = date.fromisoformat(blocking_day)
-            result["blocking_holdings_date"] = blocking_day
-            result["blocking_holdings_issues"] = self._describe_issues(blocking_day, row["blocking_holdings_issues"], action_issue)
+        if blocker := self._holdings_gap(row, action_issue):
+            result["blocking_holdings_date"] = blocker["date"]
+            result["blocking_holdings_issues"] = blocker["issues"]
         issues = self._describe_issues(day, issues, action_issue)
         previous_date = date.fromisoformat(row["previous_date"]) if row["previous_date"] else None
         if (not resolved.sufficient or previous_date != resolved.previous_as_of) and "calendar-missing" not in issues:
@@ -237,6 +255,7 @@ class TradingPnlQueries:
             "closing_value": money(after) if after is not None else None,
             "buy_cost": row["buy_cost"], "sell_proceeds": row["sell_proceeds"],
             "commission": row["commission"], "other_fees": row["other_fees"], "cash_adjustment": row["cash_adjustment"],
+            "unallocated_fees": row.get("unallocated_fees", "0.00"),
         }
         if before is not None and after is not None:
             pnl = money(after - before + Decimal(row["sell_proceeds"]) - Decimal(row["buy_cost"]) + Decimal(row["cash_adjustment"]))
@@ -245,6 +264,14 @@ class TradingPnlQueries:
             elif can_estimate and coverage_gap is not None and issues == ["coverage-unconfirmed"]:
                 result.update(status="estimated", estimated_pnl=pnl)
         return result
+
+    @staticmethod
+    def _holdings_gap(row: dict, action_issue: Callable[[date, str], str | None] | None) -> dict | None:
+        if value := row.get("blocking_holdings_date"):
+            blocking_day = date.fromisoformat(value)
+            return {"date": blocking_day,
+                    "issues": TradingPnlQueries._describe_issues(blocking_day, row["blocking_holdings_issues"], action_issue)}
+        return None
 
     @staticmethod
     def _describe_issues(day: date, issues: list[str], action_issue: Callable[[date, str], str | None] | None) -> list[str]:

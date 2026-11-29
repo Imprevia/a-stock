@@ -235,6 +235,8 @@ Dashboard 与所有采集任务通过 PostgreSQL ClusterIP Service 访问共享�
 
 普通 TrueNAS Helm 发布同时按 release 派生名称和固定 legacy 名称做只读查询；stored manifest 或 live state 中任一 legacy CronJob 存在时，即使它为 suspended，也必须在 build、Helm write 或 application rollback 前 fail closed。该 guard 不把 PostgreSQL StatefulSet/PVC 纳入旧调度 ownership，也不提供修改 CronJob 的正向能力。离线 render 必须证明所有支持的 profile 都不含 application CronJob，目标组件写入仍验证受审 baseline 的 release/namespace。
 
+TrueNAS 的 Tailscale HTTP 看板经 1.21 上的 NGINX 转发到 `NodePort:32001`。版本化的虚拟主机配置只对 `/api/trading-pnl/drafts` 采用 32 MiB 请求体上限，为 6 张各 5 MiB 的截图及 multipart 封装留出空间。应用仍校验单张大小、张数和批次大小。
+
 ### TrueNAS k3s 组件化部署边界
 
 `scripts/deploy-truenas-k3s.sh` 是 TrueNAS 的唯一组件入口，`--component` 只保留
@@ -721,6 +723,10 @@ active-direction 采集在通过既有字段、样本数和成交额非递增校
 回滚顺序为先回滚前端五视图，再停用工作台 endpoint/materializer；保留 `topStocks`、`researchRows`、旧聚合、PostgreSQL 历史和 task 记录，不删除数据、不执行自动回填。该变更不新增 CronJob、调度或生产写路径。
 ## 个人交易盈亏日历
 
+截图草稿区分原图金额和已核实的口径。台账继续使用未扣费成交额作为成交事实，交易 JSON 可带经核实的结算金额和来源。预览、提交和更正使用同一金额校验，费用聚合使用已核结算差额和可证实分项。持仓投影与账户概览共享净现金结果。
+
+月历和日期明细在同一只读查询中关联已入账成交与估算证据。账户概览按最新已结算日计算，并携带依赖的最早持仓缺项。实现范围和验收见 [截图结算金额与盈亏](exec-plans/active/fix-trading-pnl-screenshot-settlement.md)。
+
 截图导入先定位交易区域，再解析字段和有界复读。草稿命令通过台账 PostgreSQL 端口按完整证券代码和上海交易日期批量核对同日名称，读取已保存的同花顺成分快照。识别版本与图片摘要一同保留，已入账旧图重传沿用原行号，清理仍移除图片和识别明细。隔离验收见 [改进交易截图识别](exec-plans/active/improve-trading-pnl-screenshot-recognition.md)。
 
 账户概览以本地最新已结算交易日为准。资金确认及更正经个人台账命令写入 PostgreSQL，月历查询复用持仓估值和成交净额。外部全量采集把目标日交给独立的盈亏子任务，持久化进度和恢复依据。子任务按有效台账版本去重，采集状态仅公开子任务日期及状态。
@@ -729,6 +735,6 @@ active-direction 采集在通过既有字段、样本数和成交额非递增校
 
 显式 `POST /api/trading-pnl/evidence/fuyao` 通过应用端口使用共享 Fuyao 客户端和请求预算。命令分阶段保存经核实的交易日历与所需的不复权收盘价，使用台账 revision 检查并发修改，外部请求不持有台账事务。证据保存复用现有 PostgreSQL 表与投影。日线适配器以明确的 Fuyao 单股、不复权日线请求绑定官方响应，校验上海交易日及回显冲突，并经应用端口传递逐日校验结果。请求失败的脱敏诊断留在基础设施层。补录和更正结果链接至受影响日期，流水确认继续由用户单独提交。
 
-确认命令锁定台账版本，重查图片行、强身份和疑似重复，并在同一事务写流水、保留确认结果及重建最早受影响日期起的持仓投影。命令用日历证据确认相邻交易日。GET 在只读 PostgreSQL 快照中读取持仓和收盘价，月历与日期明细共用估值口径。独立的个人日历补录图层按精确日期合并本地证据。OCR 使用有界的 Tesseract 子进程，截图暂存和清理均在个人台账路径处理。
+确认命令锁定台账版本，重查图片行、强身份和疑似重复，并在同一事务写流水、保留确认结果及重建最早受影响日期起的持仓投影。命令用日历证据确认相邻交易日。持仓重放以最近可用的持仓记录为起点，缺少可用记录时从期初重放，历史台账没有计算批次时也采用同一规则。GET 在只读 PostgreSQL 快照中读取持仓和收盘价，月历与日期明细共用估值口径。独立的个人日历补录图层按精确日期合并本地证据。OCR 使用有界的 Tesseract 子进程，截图暂存和清理均在个人台账路径处理。
 
 入账后计算以确认审计中的批次为入口。`POST /api/trading-pnl/calculations/{batch_id}` 启动计算，`GET` 同路径读取本地状态。PostgreSQL 保存批次范围、执行租约及可独立核验的公司行动事件。外部取证在事务外运行，写入时复核台账版本和租约。公司行动适配保留可核验的 Fuyao 原始事件及来源。覆盖未知或实际权益无法核定时保留缺项，使用现有本地证据导入补齐后重算。流水缺口随持仓投影传递，月历和明细共用本地估值，分别提供正式金额、估算金额或缺项。

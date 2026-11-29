@@ -68,7 +68,7 @@ def rebuild(repo: TradingPnlRepository, dirty: date, revision: int) -> None:
     end = repo.last_covered_date()
     if horizon is not None:
         end = max(horizon, end or horizon)
-    seed = _restore_seed(repo, start) if horizon is not None else repo.latest_day(start)
+    seed = _restore_seed(repo, start)
     # Check any unprojected sessions between the seed and the earliest changed date.
     repo.reset_days((seed["as_of"] if seed else opening_date) + ONE_DAY)
     if end is not None:
@@ -137,8 +137,8 @@ def _replay(
             blocking_issues = holdings_issues
         if any(item.fees_pending for item in executions):
             issues.append("fees-unconfirmed")
-        buy_cost = sum((item.gross + item.commission + item.other_fees for item in executions if item.side == "buy"), ZERO)
-        sell_proceeds = sum((item.gross - item.commission - item.other_fees for item in executions if item.side == "sell"), ZERO)
+        buy_cost = sum((item.cash_amount for item in executions if item.side == "buy"), ZERO)
+        sell_proceeds = sum((item.cash_amount for item in executions if item.side == "sell"), ZERO)
         yield day, {
             "previous_date": resolved.previous_as_of.isoformat() if resolved.previous_as_of is not None else None,
             "opening": before, "closing": closing, "issues": issues,
@@ -149,6 +149,7 @@ def _replay(
             "cash_adjustment": money(adjustment), "buy_cost": money(buy_cost), "sell_proceeds": money(sell_proceeds),
             "commission": money(sum((item.commission for item in executions), ZERO)),
             "other_fees": money(sum((item.other_fees for item in executions), ZERO)),
+            "unallocated_fees": money(sum((item.unallocated_fees for item in executions), ZERO)),
         }
         if action_candidates is not None:
             if closing is not None:

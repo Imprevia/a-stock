@@ -125,6 +125,31 @@ describe('盈亏日历', () => {
     wrapper.unmount()
   })
 
+  it('区分零笔成交的估算与有成交但待补证据，并定位持仓缺项', async () => {
+    const blocked = { ...day, date: '2026-01-23', status: 'insufficient', pnl: null, has_recorded_fills: true,
+      issues: ['prior-holdings-unconfirmed'], blocking_holdings_date: '2026-01-22',
+      blocking_holdings_issues: ['missing-actions:603019.SH'] }
+    const estimated = { ...day, status: 'estimated', pnl: null, estimated_pnl: '12.30',
+      has_recorded_fills: false, issues: ['coverage-unconfirmed'] }
+    const metric = { amount: null, status: 'insufficient', issues: ['prior-holdings-unconfirmed'] }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => response(url.includes('/days/')
+      ? { ...blocked, date: '2026-01-22', has_recorded_fills: false, issues: ['missing-actions:603019.SH'] }
+      : { ...january, days: [estimated, blocked], account_summary: {
+        as_of: '2026-01-23', latest_verified: true, total_assets: metric, market_value: metric, total_pnl: metric,
+        holdings_gap: { date: '2026-01-22', issues: ['missing-actions:603019.SH'] },
+      } })))
+    const { wrapper, router } = await page('/trading-pnl?month=2026-01')
+    expect(wrapper.get('.pnl-calendar [aria-label*="按零笔成交估算"]').text()).toContain('¥12.30')
+    expect(wrapper.get('.pnl-calendar [aria-label*="有已入账成交"]').text()).toContain('待补证据')
+    const overview = wrapper.get('[aria-label="账户概览"]')
+    expect(overview.text()).toContain('603019.SH 公司行动待核对')
+    await overview.get('a').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.params.date).toBe('2026-01-22')
+    expect(wrapper.text()).toContain('603019.SH 公司行动待核对')
+    wrapper.unmount()
+  })
+
   it('修正后重新核对，遇到重复冲突时呈现匹配并只发送一次确认', async () => {
     let confirmCount = 0
     let reviewCount = 0
@@ -207,7 +232,45 @@ describe('盈亏日历', () => {
     await flushPromises()
     expect(sent?.rows.map(row => row.name_edited)).toEqual([false, true, false])
     expect(sent?.rows[1].fields.name).toBe('')
-    expect(decision().map(item => item.element.value)).toEqual(['', '', 'skip'])
+    expect(decision().map(item => item.element.value)).toEqual(['add', 'add', 'skip'])
+    wrapper.unmount()
+  })
+
+  it('按原图补填结算金额并保留未变更的入账选择', async () => {
+    const specimen = structuredClone(draft)
+    const first = specimen.images[0].rows[0]
+    first.fields.amount = null
+    first.issues = ['请核对结算金额']
+    specimen.images[0].rows.push({ ...first, row_number: 1, issues: [], fields: { ...first.fields, amount: '9815.00' } })
+    const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/drafts')) return response(specimen)
+      const rows = JSON.parse(String(options?.body)).rows
+      if (url.endsWith('/preview')) {
+        expect(rows[0].fields).toMatchObject({ amount: null, settlement_amount: '9820.12', settlement_source: 'user-confirmed' })
+        const next = structuredClone(specimen)
+        next.images[0].rows[0] = { ...first, fields: { ...rows[0].fields, amount: '9815.00' }, issues: [], settlement_fee: '5.12' }
+        return response(next)
+      }
+      expect(rows.map((row: { decision: string }) => row.decision)).toEqual(['add', 'add'])
+      return response(imported)
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const { wrapper } = await page('/trading-pnl/import')
+    await uploadAndReview(wrapper)
+    const records = wrapper.findAll('.pnl-edit')
+    await records[1].get('.pnl-select-decision select').setValue('add')
+    await records[0].get('select[name="amount_basis"]').setValue('settlement')
+    await records[0].get('input[name="settlement_amount"]').setValue('9820.12')
+    expect(button(wrapper, '确认本批').attributes('disabled')).toBeDefined()
+    await button(wrapper, '重新核对识别结果').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('费用合计 ¥5.12')
+    expect((records[1].get('.pnl-select-decision select').element as HTMLSelectElement).value).toBe('add')
+    await records[0].get('.pnl-select-decision select').setValue('add')
+    expect(button(wrapper, '确认本批').attributes('disabled')).toBeUndefined()
+    await button(wrapper, '确认本批').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('入账完成')
     wrapper.unmount()
   })
 

@@ -104,6 +104,9 @@ class Ledger:
         return [{"id": 1, "revision": 1, "digest": "image", "row_number": 0, "data": trade.model_dump(mode="json")}
                 for trade in ranged(self.fills, start, end).values() if after == 0][:limit]
 
+    def filled_trade_dates(self, start, end):
+        return {day for day, trade in ranged(self.fills, start, end).items() if trade.filled_quantity}
+
 
 def test_estimation_is_bounded_and_updates_after_coverage_or_price_change():
     repo = Ledger()
@@ -134,6 +137,7 @@ def test_estimation_is_bounded_and_updates_after_coverage_or_price_change():
     rebuild(repo, SELL, 3)
     day = queries.day(SELL)
     month_day = next(row for row in queries.month(2026, 1)["days"] if row["date"] == SELL)
+    assert day["has_recorded_fills"] is month_day["has_recorded_fills"] is False
     assert day["coverage"] == "complete"
     assert day["status"] == month_day["status"] == "estimated"
     assert day["estimated_pnl"] == month_day["estimated_pnl"] == "100.00"
@@ -173,6 +177,11 @@ def test_action_and_sell_conflicts_block_later_estimates_without_losing_the_caus
     assert blocked["blocking_holdings_date"] == HOLD
     assert blocked["blocking_holdings_issues"] == [f"missing-actions:{SECURITY}", f"fuyao-action-entitlement-unverified:{SECURITY}"]
     assert blocked["estimated_pnl"] is None
+    month = queries.month(2026, 1)
+    assert next(row for row in month["days"] if row["date"] == SELL)["has_recorded_fills"] is True
+    assert month["account_summary"]["holdings_gap"] == {
+        "date": HOLD, "issues": [f"missing-actions:{SECURITY}", f"fuyao-action-entitlement-unverified:{SECURITY}"],
+    }
     assert queries.missing_prices(repo, HOLD, LATER, include_unverified=False) == {(BUY, SECURITY)}
     assert (HOLD, SECURITY) in queries.missing_prices(repo, HOLD, LATER)
 
@@ -189,3 +198,29 @@ def test_action_and_sell_conflicts_block_later_estimates_without_losing_the_caus
     assert not missing_actions(repo, BUY, LATER)
     projected = project_days(repo, SELL, LATER)
     assert queries.missing_prices(repo, SELL, LATER, projections=projected) == {(HOLD, SECURITY)}
+
+
+def test_legacy_ledger_replays_after_evidence_changes_without_calculation_batch():
+    repo = Ledger()
+    repo.covers.update({BUY: "complete", HOLD: "no-trades"})
+    repo.closes = {BUY: 11, HOLD: 12, SELL: 13}
+    repo.confirm_action(SELL)
+    queries = TradingPnlQueries(repo.read, lambda: OUTSIDE)
+    rebuild(repo, BUY, 1)
+    for row in repo.rows.values():
+        del row["blocking_holdings_date"], row["blocking_holdings_issues"]
+    assert queries.day(SELL)["blocking_holdings_date"] is None
+
+    # Replaying a later evidence update must recover the earlier blocker.
+    rebuild(repo, SELL, 2)
+    assert queries.day(SELL)["blocking_holdings_date"] == HOLD
+    assert queries.day(SELL)["blocking_holdings_issues"] == [f"missing-actions:{SECURITY}"]
+    assert queries.day(SELL)["pnl"] is None
+
+    repo.confirm_action(HOLD)
+    rebuild(repo, HOLD, 3)
+    month = {row["date"]: row for row in queries.month(2026, 1)["days"]}
+    for day in (HOLD, SELL):
+        detail = queries.day(day)
+        assert detail["status"] == month[day]["status"] == "ok"
+        assert detail["pnl"] == month[day]["pnl"] == "100.00"

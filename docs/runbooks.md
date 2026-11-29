@@ -957,7 +957,37 @@ active/suspended CronJob 或无法确定状态即停止，不提供 mutation/cle
 
 截至 2026-11-28 19:09（上海时间），A 股看板运行在 TrueNAS k3s `a-stock` release revision 164（应用版本 `a44cbe5`，PostgreSQL Alembic `0010_pnl_calculation`）。1.21 的 NGINX 将 `gyt.tail0007b1.ts.net` 的 HTTP `80` 虚拟主机反代到 TrueNAS NodePort `192.168.1.20:32001`。两个入口均已通过首页、健康、盈亏日历、导入页、日期明细及计算状态 API 只读验收。可使用 [Tailscale 看板入口](http://gyt.tail0007b1.ts.net/) 或 [TrueNAS NodePort](http://192.168.1.20:32001/)。发布证据见[盘后盈亏计算发布计划](exec-plans/active/deploy-trading-pnl-calculation-20261128.md)。
 
+截至 2026-11-28 22:59（上海时间），`a-stock` 已升级至 Helm revision 167（应用版本 `4aff5a7`，Alembic `0011_pnl_account`）。LAN 和 Tailscale 的盈亏日历、账户概览及资金接口契约均通过只读检查。[发布记录](exec-plans/active/deploy-scheduled-trading-pnl-20261128.md)
+
+截至 2026-11-29 00:38（上海时间），`a-stock` 已升级到 Helm revision 170（应用 `85056d4`，Alembic `0012_pnl_recognition`）。LAN 和 Tailscale 的健康、导入页和盈亏只读查询均通过。两条入口均将约 1.2 MiB 的合成探测请求交给应用校验。现场未创建草稿。[发布记录](exec-plans/active/deploy-trading-screenshot-recognition-20261129.md)
+
 同一域名的 HTTPS `443` 由 Tailscale Serve 转发到 `127.0.0.1:80`，再由 NGINX 转发到 `127.0.0.1:3080` 上的 DeepSeek Harness Web UI。1.21 的 `443` 局域网监听也走同一后端。旧的 `8443` 入口仅为历史建议，当前没有监听。1.20 的 `6443` 只供集群本机访问，1.21 的 Helm/kubectl 默认经临时 SSH 回环隧道管理。
+
+#### Tailscale 交易截图导入返回 413
+
+检查 1.21 的 `/var/log/nginx/error.log`。若 `POST /api/trading-pnl/drafts` 对应 `client intended to send too large body`，将已审阅的 `deploy/truenas/nginx/a-stock-tailnet-http.conf` 与现场同名配置比较。候选配置在精确上传路径设 32 MiB，应用继续限制每批 6 张、每张 5 MiB。局域网可用 [NodePort 直连导入](http://192.168.1.20:32001/trading-pnl/import)。
+
+获准后由 1.21 管理员从仓库根目录执行。先用 `diff -u` 检查差异，确认候选配置仅新增截图上传的精确路径后再运行下列命令。备份文件名避开 NGINX 的 `*.conf` 加载范围。
+
+```bash
+(
+  set -e
+  candidate=deploy/truenas/nginx/a-stock-tailnet-http.conf
+  live=/etc/nginx/conf.d/a-stock-tailnet-http.conf
+  sudo -v
+  backup=$(sudo mktemp "${live}.bak.XXXXXX")
+  sudo cp -p -- "$live" "$backup"
+  if sudo install -m 0644 -- "$candidate" "$live" && sudo nginx -t && sudo systemctl reload nginx; then
+    printf '已重载 NGINX，备份 %s\n' "$backup"
+  else
+    sudo cp -p -- "$backup" "$live"
+    sudo nginx -t && sudo systemctl reload nginx
+    exit 1
+  fi
+)
+```
+
+上线后检查 Tailscale `/api/health`，再用大于 1 MiB 的合成 multipart 文件，将文件字段命名为 `probe`，提交到上传路径。预期 API 返回 JSON `422` 和 `请用 images 字段上传截图`，校验发生在创建草稿之前。
 
 ### TrueNAS NodePort 与采集写入口
 
@@ -1743,6 +1773,10 @@ assessment.state=insufficient 时页面显示：分数不足 / 暂无完整证�
 发布或回滚顺序：先发布/回滚前端五视图，再启用/停用 additive workbench resource 与 materializer，最后观察旧 `/active-direction` Top-10 消费者。回滚不得删除 `researchRows`、旧 JSON、数据库历史或任务记录，不新增 CronJob/调度/生产回填。真实 provider smoke、历史重建和生产写入均需另行授权的独立 active plan。
 ## 个人交易盈亏日历
 
+核对截图时，按截图右侧金额的含义选择未扣费成交额或结算金额。结算金额缺读时对照原图补录，再重新核对。页面显示费用合计及未拆分部分，金额冲突或重复匹配变化时按行处理。账户概览的持仓缺项可进入对应交易日核对。未入账成交日的估算按零笔成交推算，缺少行情或公司行动证据时按既有补证入口处理。
+
+确认结算金额后，交易 JSON 可包含结算字段。生产回退须使用已验证能读取该格式并按同一口径重算的应用构建。
+
 在月历上方查看最近已结算日的账户概览，并按实际情况确认期初现金及截至当日的累计净入金。确认累计净入金为零时填写 `0`。
 
 外部定时采集沿用现有全量入口和幂等键。市场采集进入终态后开始计算当日盈亏。采集批次的 `pnlCalculation` 显示目标日和进度，日历和日期明细显示金额或具体缺项。市场任务已完成而盈亏仍为 `pending` 或 `running` 时，继续读取批次的 `statusUrl`。同一时隙重试复用原键。后续每次获准的盘后调用会尝试恢复一个已登记且可重试的旧日期。
@@ -1766,3 +1800,5 @@ assessment.state=insufficient 时页面显示：分数不足 / 暂无完整证�
 日线补齐结果分别提示请求被拒、凭据或权限问题、限流或请求预算耗尽、服务暂不可用、响应未通过校验，以及目标日缺少可用收盘价。排查失败时可查看后端的 `Fuyao ledger history failed` 日志，按证券、日期范围和原因筛选，核对可用的 HTTP 状态、Fuyao 业务码和请求标识摘要。限流后可稍后重试。仍缺的日期可导入有来源的当日不复权行情。
 
 入账后计算由结果页的「计算盈亏」显式触发。若结果部分完成，按日期和证券核对缺项再重试。Fuyao 公司行动响应缺覆盖或实际权益证据时，通过「导入本地盘后证据」提交有来源的逐日无事件确认或实际权益调整，重算受影响的日期。隔离验收使用合成截图、固定日历、不复权日线及公司行动响应和独立 PostgreSQL，覆盖断线恢复、历史补录和卖清之后的持仓。使用普通月历与日期明细验证只读路径。
+
+没有计算批次的历史台账在导入证据或确认流水后，也会从可用的持仓记录重放。若旧记录的持仓已断开且无法定位首个缺项，则从期初重放。后续日期的明细会指向仍需补证的最早持仓缺项。

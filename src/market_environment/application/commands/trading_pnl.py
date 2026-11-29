@@ -24,6 +24,7 @@ SECURITY_CODE = TypeAdapter(Security)
 DRAFT_REQUIRED_FIELDS = {
     "date": "交易日期", "security": "证券代码", "side": "买卖方向",
     "status": "委托状态", "filled_quantity": "实际成交股数",
+    "settlement_amount": "结算金额", "settlement_source": "结算金额口径",
 }
 
 
@@ -64,6 +65,10 @@ def _possible_duplicate(trade: Trade, known: Trade) -> bool:
     return all(getattr(trade, field) == getattr(known, field) for field in (
         "date", "security", "side", "status", "filled_quantity", "price", "amount",
     ))
+
+
+def _same_confirmed_trade(trade: Trade, known: Trade) -> bool:
+    return trade.model_dump(exclude={"settlement_source"}) == known.model_dump(exclude={"settlement_source"})
 
 
 def _screenshot_name_key(fields: dict) -> tuple[date, str] | None:
@@ -192,7 +197,7 @@ class TradingPnlCommands:
         identity = _strong_identity(trade)
         known = repo.strong_match(identity) if identity else None
         if known is not None:
-            kind = "same-id" if Trade.model_validate(known["data"]) == trade else "id-conflict"
+            kind = "same-id" if _same_confirmed_trade(trade, Trade.model_validate(known["data"])) else "id-conflict"
             return [{"kind": kind, "id": known["id"], "fields": known["data"]}], True
         matches = [
             {"kind": "possible", "id": candidate["id"], "fields": candidate["data"]}
@@ -232,13 +237,24 @@ class TradingPnlCommands:
             rows = []
             for number, entry in enumerate(image["rows"]):
                 edit = changes.pop((digest, number), None)
-                values = entry["fields"] if edit is None else edit["fields"]
+                original = entry["fields"]
+                values = original if edit is None else edit["fields"]
+                if values.get("settlement_source") == "screenshot-layout" and (
+                    original.get("settlement_source"), original.get("settlement_amount")
+                ) != ("screenshot-layout", values.get("settlement_amount")):
+                    values = {**values, "settlement_source": "user-confirmed"}
                 review = {}
                 if not confirming:
                     auto_fill = edit is None or edit.get("name_edited") is False
                     values, name_review = _review_name(values, entry["fields"].get("name", ""), auto_fill, names)
                     review["name_review"] = name_review
                 trade, issues = self._check_trade(values)
+                settlement_fee = trade.settlement_fee if trade is not None else None
+                if settlement_fee is not None:
+                    values = {**values, "amount": money(trade.amount)}
+                elif issues and values.get("amount") is not None and values.get("settlement_source") is None:
+                    if any("成交额、价格和实际成交股数" in issue for issue in issues):
+                        issues.append("请核对原图右侧是未扣费成交额还是结算金额")
                 if trade is not None and (trade.date > self.today() or (state["opening_date"] and trade.date <= state["opening_date"])):
                     issues.append("交易日超出当前台账区间")
                 matches, blocked = self._matches(repo, digest, number, trade)
@@ -250,6 +266,8 @@ class TradingPnlCommands:
                                             "row_number": other_number, "fields": other.model_dump(mode="json")})
                     previous.append((digest, number, trade))
                 rows.append({**entry, **review, "fields": values, "digest": digest, "row_number": number,
+                             "screenshot_amount": original.get("settlement_amount") if original.get("settlement_source") else original.get("amount"),
+                             "settlement_fee": money(settlement_fee) if settlement_fee is not None else None,
                              "issues": issues, "matches": matches, "blocked": blocked})
             images.append({
                 "digest": digest, "hints": image["hints"], "rows": rows,
@@ -406,6 +424,10 @@ class TradingPnlCommands:
                 raise PnlCommandError("未找到该交易记录", 404)
             if original["revision"] != expected:
                 raise PnlCommandError("记录已更新，请刷新后重新核对", 409)
+            if trade.settlement_source == "screenshot-layout":
+                previous = Trade.model_validate(original["data"])
+                if previous.settlement_source != trade.settlement_source or previous.settlement_amount != trade.settlement_amount:
+                    trade = trade.model_copy(update={"settlement_source": "user-confirmed"})
             if not state["opening_date"] or not state["opening_date"] < trade.date <= self.today():
                 raise PnlCommandError("交易日超出当前台账区间")
             calendar = LocalSessions(repo.sessions(trade.date - timedelta(days=32), trade.date + timedelta(days=32)))
