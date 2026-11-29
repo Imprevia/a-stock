@@ -708,6 +708,68 @@ def compare_release_exact(
         fail("stored release manifest differs from the reviewed packet")
 
 
+def compare_application_images_only(
+    current: list[dict[str, Any]], desired: list[dict[str, Any]],
+    current_values: dict[str, Any], desired_values: dict[str, Any],
+    release_name: str, namespace: str,
+) -> bool:
+    """Validate both complete packets and allow only their two application image fields."""
+    current, desired = copy.deepcopy((current, desired))
+    current_values, desired_values = copy.deepcopy((current_values, desired_values))
+    images = []
+    database_references = []
+    persistent_resources = []
+    for packet, values in ((current, current_values), (desired, desired_values)):
+        _validate_resource_namespaces(packet, namespace, "complete release")
+        require_no_cronjobs(packet, "complete release")
+        dashboard = _dashboard_container(
+            _dashboard_deployment(packet, release_name, "complete release"), "complete release"
+        )
+        image = dashboard.get("image")
+        image_values = values.get("image")
+        if not isinstance(image_values, dict) or not all(
+            isinstance(image_values.get(key), str) and image_values[key]
+            for key in ("repository", "tag")
+        ) or image != f"{image_values['repository']}:{image_values['tag']}":
+            fail("complete release image does not match effective values")
+        database_reference = _required_secret_reference(
+            _environment_index(dashboard, "Dashboard"), "MARKET_ENVIRONMENT_DATABASE_URL", "Dashboard database URL"
+        )
+        database_references.append(database_reference)
+        persistent_resources.append(indexed([item for item in packet if item.get("kind") == "PersistentVolumeClaim"]))
+        hooks = _validate_reviewed_hooks(packet, release_name, image)
+        if hooks:
+            hook = hooks[0]
+            containers = hook["spec"]["template"]["spec"]["containers"]
+            if len(containers) != 1 or hook["metadata"]["name"] != release_name + "-schema-migration":
+                fail("complete release schema hook identity differs")
+            migration_reference = _required_secret_reference(
+                _environment_index(containers[0], "schema hook"),
+                "MARKET_ENVIRONMENT_DATABASE_URL", "schema migration database URL",
+            )
+            if migration_reference != database_reference:
+                fail("schema hook and Dashboard must use the same database reference")
+            containers[0]["image"] = "<application-image>"
+        dashboard["image"] = "<application-image>"
+        image_values.pop("repository")
+        image_values.pop("tag")
+        images.append(image)
+    if database_references[0] != database_references[1] or persistent_resources[0] != persistent_resources[1]:
+        fail("application release changes the database reference or persistent resource contract")
+    current_by_key, desired_by_key = indexed(current), indexed(desired)
+    return (
+        len(helm_hooks(current)) == 1
+        and len(helm_hooks(desired)) == 1
+        and images[0] != images[1]
+        and current_by_key.keys() == desired_by_key.keys()
+        and all(
+            json.dumps(current_by_key[key], sort_keys=True) == json.dumps(desired_by_key[key], sort_keys=True)
+            for key in current_by_key
+        )
+        and json.dumps(current_values, sort_keys=True) == json.dumps(desired_values, sort_keys=True)
+    )
+
+
 def compare_hooks_exact(
     current: list[dict[str, Any]], desired: list[dict[str, Any]]
 ) -> None:
@@ -920,7 +982,8 @@ def verify_runtime_image(
     namespace: str,
     image: str,
     digest: str,
-) -> None:
+    config_digest: str | None = None,
+) -> str:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         fail("frozen image digest must be sha256 followed by 64 lowercase hex characters")
 
@@ -1087,7 +1150,16 @@ def verify_runtime_image(
     # but are not interchangeable. The exact tag is already bound above and
     # verify-containerd-image separately binds that tag to the reviewed
     # manifest digest, so only require a well-formed runtime imageID here.
-    image_id_digest(dashboard_statuses[0].get("imageID"))
+    actual_digest = image_id_digest(dashboard_statuses[0].get("imageID"))
+    if config_digest is not None:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest):
+            fail("invalid image config digest")
+        if actual_digest not in {digest, config_digest}:
+            fail("Ready Dashboard Pod imageID differs from the verified image")
+    name = pod_metadata.get("name")
+    if not isinstance(name, str) or not name:
+        fail("Ready Dashboard Pod name is missing")
+    return name
 
 
 def _verify_refresh_gate_runtime(
@@ -1689,6 +1761,38 @@ def compare_live_desired(
             fail(f"live declarative state differs from desired for {key}")
 
 
+def compare_complete_live_release(
+    live: list[dict[str, Any]], desired: list[dict[str, Any]], release_name: str, namespace: str,
+) -> None:
+    kinds = {**MANUAL_REFRESH_LIVE_KINDS, "Ingress": "networking.k8s.io/v1"}
+    for packet in (live, desired):
+        if any(item.get("kind") not in kinds for item in packet):
+            fail("complete live comparison contains an unsupported resource type")
+    expected = _tracked_release_resources(desired, release_name, namespace, "desired", kinds)
+    actual = _tracked_release_resources(live, release_name, namespace, "live", kinds)
+    counts = {kind: sum(key[1] == kind for key in expected) for kind in kinds}
+    if not (counts["Deployment"] == counts["StatefulSet"] == 1 and counts["Service"] == 2
+            and counts["PersistentVolumeClaim"] >= 1 and counts["Ingress"] <= 1):
+        fail("stored release does not contain a complete application and database")
+    if actual.keys() != expected.keys():
+        fail("live resource set differs from complete stored release")
+    for key in actual:
+        metadata = _metadata(actual[key], "live resource")
+        annotations = metadata.get("annotations") or {}
+        if (
+            annotations.get("meta.helm.sh/release-name") != release_name
+            or annotations.get("meta.helm.sh/release-namespace") != namespace
+            or metadata["labels"].get("app.kubernetes.io/managed-by") != "Helm"
+            or metadata.get("deletionTimestamp") is not None
+        ):
+            fail(f"live ownership or lifecycle cannot be proven for {key}")
+        normalized_live, normalized_desired = _normalize_live_desired_pair(
+            actual[key], expected[key], release_name, namespace
+        )
+        if normalized_live != normalized_desired:
+            fail(f"live declarative state differs from complete stored release for {key}")
+
+
 def compare_manual_refresh_live_desired(
     live: list[dict[str, Any]],
     desired: list[dict[str, Any]],
@@ -1765,6 +1869,8 @@ def main() -> None:
     runtime.add_argument("--image", required=True)
     runtime.add_argument("--digest", required=True)
 
+    runtime.add_argument("--config-digest")
+    runtime.add_argument("--print-pod", action="store_true")
     live_desired = subparsers.add_parser("compare-live-desired")
     live_desired.add_argument("--desired", type=Path, required=True)
     live_desired.add_argument("--release-name", required=True)
@@ -1879,6 +1985,18 @@ def main() -> None:
     hooks_exact.add_argument("--current", type=Path, required=True)
     hooks_exact.add_argument("--desired", type=Path, required=True)
 
+    image_delta = subparsers.add_parser("compare-application-images-only")
+    image_delta.add_argument("--current", type=Path, required=True)
+    image_delta.add_argument("--desired", type=Path, required=True)
+    image_delta.add_argument("--current-values", type=Path, required=True)
+    image_delta.add_argument("--desired-values", type=Path, required=True)
+    image_delta.add_argument("--release-name", required=True)
+    image_delta.add_argument("--namespace", required=True)
+    complete_live = subparsers.add_parser("compare-complete-live-release")
+    complete_live.add_argument("--desired", type=Path, required=True)
+    complete_live.add_argument("--release-name", required=True)
+    complete_live.add_argument("--namespace", required=True)
+
     promotion_pod = subparsers.add_parser("select-disabled-promotion-pod")
     promotion_pod.add_argument("--release-name", required=True)
     promotion_pod.add_argument("--namespace", required=True)
@@ -1900,7 +2018,7 @@ def main() -> None:
     elif args.command == "normalize-version":
         print(normalize_semver(args.version))
     elif args.command == "verify-runtime-image":
-        verify_runtime_image(
+        pod = verify_runtime_image(
             load_json_path(args.deployments, "Deployment"),
             load_json_path(args.replicasets, "ReplicaSet"),
             load_json_path(args.pods, "Pod"),
@@ -1908,6 +2026,24 @@ def main() -> None:
             args.namespace,
             args.image,
             args.digest,
+            args.config_digest,
+        )
+        if args.print_pod:
+            print(pod)
+    elif args.command == "compare-application-images-only":
+        with args.current_values.open() as current_values, args.desired_values.open() as desired_values:
+            current_mapping = yaml.safe_load(current_values)
+            desired_mapping = yaml.safe_load(desired_values)
+        if not isinstance(current_mapping, dict) or not isinstance(desired_mapping, dict):
+            fail("complete release values must be mappings")
+        image_only = compare_application_images_only(
+            load_path(args.current), load_path(args.desired), current_mapping, desired_mapping,
+            args.release_name, args.namespace,
+        )
+        print("image-only" if image_only else "other")
+    elif args.command == "compare-complete-live-release":
+        compare_complete_live_release(
+            kubectl_list_documents(sys.stdin), load_path(args.desired), args.release_name, args.namespace,
         )
     elif args.command == "compare-live-desired":
         compare_live_desired(

@@ -143,7 +143,7 @@ coordinator `Legacy*` facade。新增业务模块不得进入根目录；布局�
 | `src/market_environment/application/commands/`、`interfaces/http/` | 服务端上海日期、固定七数据集、settlement/weekend、sync-first 200/202 full endpoint、status response | `docs/architecture.md`、产品规格、`docs/runbooks.md` |
 | `src/market_environment/infrastructure/persistence/postgres/`、`postgres_schema.py`、`alembic/versions/` | 原子 key→run/tasks binding、submission recovery、failure round-trip、schema migration | `docs/architecture.md`、`docs/runbooks.md`、active plan |
 | `deploy/helm/a-stock/`、`deploy/k3s/`、`deploy/truenas/` | 不创建 CronJob；只配置 automation gate 并保持 manual 独立；所有 render 无 scheduled workload | `docs/architecture.md`、`docs/runbooks.md`、active plan |
-| `scripts/deploy-truenas-k3s.sh` 及部署 validator | 普通部署只读拒绝 stored/live `a-stock-data-collection` 与 `market-data-collection`；起始与成功后 namespace Job absent，只允许 database 阶段执行精确 `a-stock-schema-migration` hook 一次，service/final all 使用 `--no-hooks`；失败停止后续收敛并保留 failed Job 证据；不提供正向 schedule mutation | `docs/architecture.md`、`docs/runbooks.md`、active plan |
+| `scripts/deploy-truenas-k3s.sh`、`scripts/truenas-complete-release*.sh` 及部署 validator | 普通部署只读检查两个历史 CronJob 和 namespace Job。全量发布依据完整 stored/live release、镜像和 Alembic 证据选择一次禁用 hooks 的完整写入或组件流程，并读回现场与 HTTP 入口、输出终态回执。组件流程仅 database 阶段可执行一次精确 schema hook。失败保留现场证据。 | `docs/architecture.md`、`docs/runbooks.md`、active plan |
 | `apps/market-environment-dashboard/` | 兼容 nullable structured failure，优先 safe message 且保留 warning fallback | 产品规格、设计规范、`docs/runbooks.md` |
 
 外部盘后调度的一次性配置（caller/prompt 脚本、job 定义、投递目标、脚本 checksum）自 2026-10-26 起

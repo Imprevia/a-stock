@@ -222,6 +222,9 @@ def _run_guarded_deploy(
     _write_executable(
         fake_bin / "git",
         "#!/usr/bin/env bash\n"
+        "if [[ \"$*\" == 'rev-parse --git-common-dir' ]]; then\n"
+        "  printf '%s\\n' \"$FIXTURE_GIT_COMMON_DIR\"; exit 0\n"
+        "fi\n"
         "for argument in \"$@\"; do\n"
         "  if [[ \"$argument\" == status ]]; then exit 0; fi\n"
         "done\n"
@@ -277,6 +280,7 @@ def _run_guarded_deploy(
             "JOBS_MANIFEST": str(jobs_manifest),
             "FAILED_JOB_MANIFEST": str(failed_job_manifest),
             "GUARD_FAILURE": failure,
+            "FIXTURE_GIT_COMMON_DIR": str(tmp_path),
         },
         capture_output=True,
         text=True,
@@ -506,7 +510,16 @@ def test_every_ordinary_component_blocks_retained_cronjob_before_build_or_write(
     )
 
     assert completed.returncode != 0
-    assert "retired CronJob a-stock-data-collection still exists" in completed.stderr
+    if component == "all":
+        assert completed.stderr == ""
+        assert len(completed.stdout.splitlines()) == 1
+        receipt = json.loads(completed.stdout)
+        assert receipt["failure_stage"] == "preflight"
+        assert receipt["write_state"] == "not_written"
+        assert receipt["exit_code"] == completed.returncode
+    else:
+        assert "retired CronJob a-stock-data-collection still exists" in completed.stderr
+    assert any(call.startswith("kubectl get cronjob a-stock-data-collection ") for call in calls)
     assert not mutations
     assert not any(call.startswith("podman ") for call in calls)
     assert not any(call.startswith("helm upgrade ") for call in calls)

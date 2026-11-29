@@ -241,8 +241,19 @@ TrueNAS 的 Tailscale HTTP 看板经 1.21 上的 NGINX 转发到 `NodePort:32001
 
 `scripts/deploy-truenas-k3s.sh` 是 TrueNAS 的唯一组件入口，`--component` 只保留
 `all`、`database`、`service`。三种操作共享同一个 Helm release、release name、namespace 和受审 values
-packet；组件选择只改变本次期望资源集合，不创建竞争性的 Helm release。`all` 的依赖图固定为
-`postgresql -> schema migration -> service`：
+packet. 组件选择只改变本次期望资源集合。普通 `all` 使用同一发布授权，并通过部署机上的 Git 公共目录锁
+与同一仓库的其他受控操作串行执行。快速路径要求已部署的完整 stored manifest、hooks、有效 values 和 live 资源证据一致，
+候选与当前发布的差异仅限 Dashboard 和 schema hook 容器的应用镜像。目标数据库须已处于候选唯一
+Alembic head，且已验证的运行镜像与候选镜像的迁移材料一致。写前重验 release revision、冻结包、
+镜像、数据库 revision 以及保留资源身份后，执行一次 `--no-hooks --atomic --wait` 的完整更新。
+经批准的首次安装、前向迁移和其他受审配置变更使用 `postgresql -> schema migration -> service`
+组件流程。必要证据缺失或发生现场漂移时停止后续写入。
+
+普通 `all` 写后读回 stored/live 资源、Ready Pod 镜像、数据库 revision、PVC/Secret 身份与
+Job/CronJob 状态，并向 LAN 和已配置的 Tailscale 入口执行有界只读 GET。终态 JSON 回执区分
+写入与验收结果，包含阶段耗时和仓库外私有日志路径。遇到写入状态未知或写后验收失败，保留现场供受控恢复评估。
+
+组件和守卫的职责如下。
 
 - `database` 负责 PostgreSQL StatefulSet、ClusterIP、existingSecret 合同和独立 Retain RWO
   claim；旧 SQLite claim 只作为显式迁移源验证，不由 Dashboard 应用挂载，且不被隐式删除、

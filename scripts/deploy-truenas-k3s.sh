@@ -901,9 +901,13 @@ verify_frozen_runtime_image() {
   kubectl get deployment --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=$RELEASE_NAME" -o json > "$deployments_file" || return 1
   kubectl get replicasets --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=$RELEASE_NAME" -o json > "$replicasets_file" || return 1
   kubectl get pods --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=$RELEASE_NAME" -o json > "$pods_file" || return 1
+  local -a runtime_proof=()
+  if [[ -n "${4:-}" ]]; then
+    runtime_proof=(--config-digest "$4" --print-pod)
+  fi
   python3 "$PACKET_VALIDATOR" verify-runtime-image \
     --release-name "$RELEASE_NAME" --namespace "$NAMESPACE" \
-    --image "$image_ref" --digest "$digest" \
+    --image "$image_ref" --digest "$digest" "${runtime_proof[@]}" \
     --deployments "$deployments_file" --replicasets "$replicasets_file" --pods "$pods_file" || return 1
   # TrueNAS k3s 1.26 bundles an older ctr without `images info`. Build the
   # narrow JSON contract from the exact row in the stable `images ls` table.
@@ -1126,20 +1130,22 @@ require_terminal_namespace_job_evidence_unchanged() {
 
 capture_preserved_resource_identities() {
   local packet="$1"
+  local scope="${2:-all}"
   local kind name identity packet_file
-  local resources=()
+  local -a resources=()
+  local resource_rows
   packet_file="$TMP_DIR/preserved-identities-packet.yaml"
-  printf '%s\n' "$packet" > "$packet_file"
-  mapfile -t resources < <(python3 - "$COMPONENT_BASELINE_CLAIM" "$packet_file" <<'PYEOF'
+  printf '%s\n' "$packet" > "$packet_file" || return 1
+  resource_rows="$(python3 - "$COMPONENT_BASELINE_CLAIM" "$packet_file" "$scope" <<'PYEOF'
 import sys, yaml
 documents = [item for item in yaml.safe_load_all(open(sys.argv[2])) if isinstance(item, dict)]
 names = set()
 for document in documents:
-    if document.get("kind") == "PersistentVolumeClaim":
+    if document.get("kind") == "PersistentVolumeClaim" and sys.argv[3] != "secrets":
         name = (document.get("metadata") or {}).get("name")
         if name:
             names.add(("pvc", name))
-    if document.get("kind") != "Deployment":
+    if document.get("kind") not in ({"Deployment"} if sys.argv[3] == "all" else {"Deployment", "StatefulSet", "Job"}):
         continue
     containers = (((document.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers", [])
     for container in containers:
@@ -1147,12 +1153,14 @@ for document in documents:
             secret = ((entry.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name")
             if secret:
                 names.add(("secret", secret))
-if sys.argv[1]:
+if sys.argv[1] and sys.argv[3] == "all":
     names.add(("pvc", sys.argv[1]))
 for kind, name in sorted(names):
     print(f"{kind}\t{name}")
 PYEOF
-  )
+)" || return 1
+  [[ -n "$resource_rows" ]] || return 1
+  mapfile -t resources <<< "$resource_rows"
   for resource in "${resources[@]}"; do
     IFS=$'\t' read -r kind name <<< "$resource"
     case "$kind" in
@@ -1169,6 +1177,7 @@ PYEOF
         ;;
     esac
     [[ -n "$identity" ]] || return 1
+    if [[ "$scope" != all && ! "$identity" =~ ^[a-zA-Z0-9-]+\|[a-zA-Z0-9.-]+ ]]; then return 1; fi
     printf '%s\t%s\t%s\n' "$kind" "$name" "$identity"
   done
 }
@@ -1285,6 +1294,8 @@ deploy_helm_upgrade_with_component() {
     return 1
   fi
   HELM_VALUES_ARGS=(--values "$VALUES_FILE")
+  if [[ "${ORDINARY_ALL:-false}" == true ]]; then ordinary_before_helm; fi
+  local helm_result=0
   helm upgrade --install "$RELEASE_NAME" "$OPERATION_CHART_DIR" \
     --namespace "$NAMESPACE" \
     --create-namespace \
@@ -1295,7 +1306,12 @@ deploy_helm_upgrade_with_component() {
     "${helm_hook_args[@]}" \
     --atomic \
     --wait \
-    --timeout "$HELM_TIMEOUT"
+    --timeout "$HELM_TIMEOUT" || helm_result=$?
+  if ((helm_result != 0)); then
+    if [[ "${ORDINARY_ALL:-false}" == true ]]; then ordinary_observe_failed_helm; fi
+    return "$helm_result"
+  fi
+  if [[ "${ORDINARY_ALL:-false}" == true ]]; then ordinary_after_helm || return 1; fi
 }
 
 deploy_component_step() {
@@ -1357,6 +1373,20 @@ deploy_component_step() {
 }
 
 assert_component_value "$COMPONENT_NAME"
+
+ORDINARY_ALL=false
+if [[ "$OPERATION" == deploy && "$COMPONENT_NAME" == all ]]; then
+  ORDINARY_ALL=true
+  ORDINARY_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+  ORDINARY_REPO="$(dirname -- "$ORDINARY_SCRIPT_DIR")"
+  ORDINARY_RECEIPT="$ORDINARY_SCRIPT_DIR/truenas-release-receipt.py"
+  ORDINARY_ALEMBIC="$ORDINARY_SCRIPT_DIR/truenas-alembic-evidence.py"
+  # shellcheck source=scripts/truenas-complete-release-receipt.sh
+  source "$ORDINARY_SCRIPT_DIR/truenas-complete-release-receipt.sh"
+  # shellcheck source=scripts/truenas-complete-release.sh
+  source "$ORDINARY_SCRIPT_DIR/truenas-complete-release.sh"
+  ordinary_init_receipt || die 'could not initialize the private deployment log'
+fi
 
 if [[ -f "$ENV_FILE" ]]; then
   # The file is an operator-owned local configuration file.
@@ -1994,6 +2024,9 @@ cleanup() {
         ;;
     esac
   fi
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ordinary_terminal_receipt "$exit_code" || true
+  fi
   chmod -R u+w "$TMP_DIR" >/dev/null 2>&1 || true
   rm -rf -- "$TMP_DIR"
   exit "$exit_code"
@@ -2141,6 +2174,7 @@ if [[ "$OPERATION" == deploy || "$OPERATION" == disable-manual-refresh \
   fi
   verify_generic_deploy_precondition
   if [[ "$OPERATION" == deploy ]]; then
+    if [[ "$ORDINARY_ALL" == true ]]; then ORDINARY_REASON=baseline_unverified; fi
     require_namespace_jobs_absent 'ordinary deployment initial precondition' \
       || die 'ordinary deployment requires namespace Jobs absent before build or Helm write'
   fi
@@ -2632,6 +2666,24 @@ require_render_has_no_cronjob 'frozen generic release packet' "$PRE_WRITE_RENDER
 if [[ "$COMPONENT_NAME" == "database" ]]; then
   log "component=database: skipping image build/smoke/save/scp/import; PVC contract is verified by the rendered packet only"
 else
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ORDINARY_REASON=release_evidence_conflict
+    printf '%s\n' "$RENDERED_PACKET" > "$TMP_DIR/ordinary-candidate"
+    ORDINARY_VALUES_HASH="$(sha256sum "$VALUES_FILE")"
+    chmod a-w "$VALUES_FILE"
+    verify_rendered_component_contract "$RENDERED_PACKET" "$DEPLOY_IMAGE_REPOSITORY" "$DEPLOY_IMAGE_TAG" \
+      || die 'frozen full release failed the component contract'
+    ORDINARY_DATABASE_PACKET="$(render_release_packet "$OPERATION_CHART_DIR" "$VALUES_FILE" "" "$TARGET_KUBERNETES_VERSION" \
+      "$RELEASE_NAME" "$NAMESPACE" --set "image.repository=$DEPLOY_IMAGE_REPOSITORY" \
+      --set "image.tag=$DEPLOY_IMAGE_TAG" --set component=database)" || die 'frozen database packet could not render'
+    verify_database_component "$ORDINARY_DATABASE_PACKET" || die 'frozen database hook contract failed'
+    ordinary_effective_values > "$TMP_DIR/ordinary-values" || die 'could not resolve frozen effective Helm values'
+    ordinary_snapshot "$TMP_DIR/ordinary-before" || die 'could not prove current release state'
+    ORDINARY_REVISION="$(<"$TMP_DIR/ordinary-before/revision")"
+    ordinary_candidate_tag_absent || die 'candidate image tag is already used or target query failed'
+    ORDINARY_REASON=stage_failed
+    ordinary_stage build
+  fi
   log "building $IMAGE"
   helm lint --strict "$OPERATION_CHART_DIR"
   podman build \
@@ -2640,6 +2692,17 @@ else
     --tag "$IMAGE" \
     "$REPO_DIR"
 
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ORDINARY_LOCAL_CONFIG="$(podman image inspect --format '{{.Id}}' "$IMAGE")"
+    ORDINARY_LOCAL_CONFIG="sha256:${ORDINARY_LOCAL_CONFIG#sha256:}"
+    [[ "$ORDINARY_LOCAL_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'could not identify the locally built candidate image'
+    podman run --rm -i --pull=never --network=none --read-only --entrypoint python "$IMAGE" -B - image \
+      < "$ORDINARY_ALEMBIC" > "$TMP_DIR/ordinary-migrations" || die 'could not read candidate Alembic evidence'
+    ORDINARY_REASON=release_evidence_conflict
+    ordinary_choose_path || die 'could not classify the frozen release and database evidence'
+    ORDINARY_REASON=stage_failed
+    ordinary_stage local_smoke
+  fi
   log 'running local health smoke test'
   podman rm -f "$SMOKE_NAME" >/dev/null 2>&1 || true
   podman run --rm --detach \
@@ -2657,6 +2720,7 @@ else
   podman stop "$SMOKE_NAME" >/dev/null
   SMOKE_CREATED=false
 
+  if [[ "$ORDINARY_ALL" == true ]]; then ordinary_stage archive; fi
   IMAGE_SIZE_RAW="$(podman image inspect --format '{{.Size}}' "$IMAGE")"
   [[ "$IMAGE_SIZE_RAW" =~ ^[1-9][0-9]{0,17}$ ]] \
     || die "could not determine a positive local image size for $IMAGE"
@@ -2685,12 +2749,20 @@ else
   [[ "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] \
     || die "could not determine the archive SHA-256 for $ARCHIVE_NAME"
 
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ORDINARY_ARCHIVE_BYTES="$(wc -c < "$ARCHIVE_PATH")"
+    ordinary_stage transfer
+  fi
   log "copying archive to $SSH_TARGET:$REMOTE_IMAGE_DIR"
   scp -P "$TRUENAS_SSH_PORT" "$ARCHIVE_PATH" "$CHECKSUM_PATH" \
     "$SSH_TARGET:$REMOTE_IMAGE_DIR/"
   rm -rf -- "$ARCHIVE_TMP_DIR"
   ARCHIVE_TMP_DIR=''
 
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ordinary_stage import
+    ordinary_candidate_tag_absent || die 'candidate image tag appeared before import'
+  fi
   log 'verifying and importing the image into k3s containerd'
   remote "set -eu
 cd '$REMOTE_IMAGE_DIR'
@@ -2707,6 +2779,11 @@ sudo -n k3s ctr --namespace k8s.io images list | grep -F -- '$IMAGE' >/dev/null
     FROZEN_IMAGE_REPOSITORY="$IMAGE_REPOSITORY"
     FROZEN_IMAGE_TAG="$IMAGE_TAG"
     FROZEN_IMAGE_DIGEST="$DISCOVERED_IMAGE_DIGEST"
+    if [[ "$ORDINARY_ALL" == true ]]; then
+      ORDINARY_MANIFEST_DIGEST="$DISCOVERED_IMAGE_DIGEST"
+      [[ "$(ordinary_image_config_digest "$DISCOVERED_IMAGE_DIGEST")" == "$ORDINARY_LOCAL_CONFIG" ]] \
+        || die 'imported manifest refers to a different candidate configuration digest'
+    fi
     log "generic all/service image frozen: reviewedHead=$REVIEWED_GIT_HEAD archiveSha256=$ARCHIVE_SHA256 image=$IMAGE manifestDigest=$FROZEN_IMAGE_DIGEST"
   fi
   if [[ "$CONTROLLED_SECTORS_OPERATION" == stage-sectors-off ]]; then
@@ -2731,6 +2808,17 @@ if [[ "$(sha256_text "$PRE_WRITE_RENDER")" != "$GENERIC_RENDER_SHA256" ]]; then
 fi
 require_render_has_no_cronjob 'immediate pre-write release packet' "$PRE_WRITE_RENDER" \
   || die "frozen generic release packet contains a retired CronJob ($COMPONENT_NAME)"
+
+if [[ "$ORDINARY_ALL" == true ]]; then
+  ORDINARY_REASON=drift_before_write
+  ordinary_snapshot "$TMP_DIR/ordinary-recheck" \
+    && diff -qr "$TMP_DIR/ordinary-before" "$TMP_DIR/ordinary-recheck" >/dev/null \
+    || die 'current release evidence drifted before the first write'
+  ordinary_effective_values > "$TMP_DIR/ordinary-values-recheck" \
+    && cmp -s "$TMP_DIR/ordinary-values" "$TMP_DIR/ordinary-values-recheck" \
+    || die 'frozen effective values drifted before the first write'
+  ordinary_stage helm
+fi
 
 HELM_VALUES_ARGS=(--values "$VALUES_FILE")
 
@@ -2761,7 +2849,9 @@ deploy_step_or_exit() {
 }
 
 if [[ "$COMPONENT_NAME" == "all" ]]; then
-  if [[ "$CONTROLLED_SECTORS_OPERATION" == stage-sectors-off ]]; then
+  if [[ "${ORDINARY_PATH:-}" == image_only ]]; then
+    log 'image-only release: one complete hook-free update'
+  elif [[ "$CONTROLLED_SECTORS_OPERATION" == stage-sectors-off ]]; then
     log 'reviewed off convergence: skipping migration/service component writes; applying one complete hook-free release'
   else
     deploy_step_or_exit database "$IMAGE_REPOSITORY" "$IMAGE_TAG"
@@ -2788,18 +2878,34 @@ if [[ "$COMPONENT_NAME" == "all" ]]; then
     verify_exact_containerd_image_digest "$DEPLOY_IMAGE_REPOSITORY:$DEPLOY_IMAGE_TAG" "$FROZEN_IMAGE_DIGEST" \
       || die 'component=all complete release containerd manifest digest drifted before Helm write'
   fi
+  if [[ "$ORDINARY_ALL" == true ]]; then ordinary_before_helm; fi
   log 'component=all final Helm write: hookMode=disabled reason=full-release-convergence'
-  helm upgrade --install "$RELEASE_NAME" "$OPERATION_CHART_DIR" \
-    --namespace "$NAMESPACE" \
-    --create-namespace \
-    "${HELM_VALUES_ARGS[@]}" \
-    --set "image.repository=$DEPLOY_IMAGE_REPOSITORY" \
-    --set "image.tag=$DEPLOY_IMAGE_TAG" \
-    --set component=all \
-    --no-hooks \
-    --atomic \
-    --wait \
+  FULL_HELM_RESULT=0
+  FULL_HELM_ARGS=(
+    --namespace "$NAMESPACE"
+    "${HELM_VALUES_ARGS[@]}"
+    --set "image.repository=$DEPLOY_IMAGE_REPOSITORY"
+    --set "image.tag=$DEPLOY_IMAGE_TAG"
+    --set component=all
+    --no-hooks
+    --atomic
+    --wait
     --timeout "$HELM_TIMEOUT"
+  )
+  if [[ "${ORDINARY_PATH:-}" == image_only ]]; then
+    helm upgrade "$RELEASE_NAME" "$OPERATION_CHART_DIR" "${FULL_HELM_ARGS[@]}" || FULL_HELM_RESULT=$?
+  else
+    helm upgrade --install "$RELEASE_NAME" "$OPERATION_CHART_DIR" --create-namespace \
+      "${FULL_HELM_ARGS[@]}" || FULL_HELM_RESULT=$?
+  fi
+  if ((FULL_HELM_RESULT != 0)); then
+    if [[ "$ORDINARY_ALL" == true ]]; then ordinary_observe_failed_helm; fi
+    warn 'complete Helm release update failed'
+    exit "$FULL_HELM_RESULT"
+  fi
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ordinary_after_helm || die 'could not confirm completed Helm write'
+  fi
   require_namespace_jobs_absent 'component=all final convergence postcondition' \
     || die 'component=all final convergence left a namespace Job behind'
   FULL_POST_RENDER="$(render_release_packet "$OPERATION_CHART_DIR" "$VALUES_FILE" "" "$TARGET_KUBERNETES_VERSION" "$RELEASE_NAME" "$NAMESPACE" \
@@ -2839,6 +2945,13 @@ if expected_jobs == 1 and (jobs[0].get("metadata") or {}).get("name") != expecte
   if [[ "$GENERIC_IMMUTABLE_IMAGE_REQUIRED" == true || "$CONTROLLED_SECTORS_OPERATION" == stage-sectors-off ]]; then
     verify_frozen_runtime_image "$DEPLOY_IMAGE_REPOSITORY" "$DEPLOY_IMAGE_TAG" "$FROZEN_IMAGE_DIGEST" \
       || die 'component=all complete release could not prove the frozen runtime image'
+  fi
+  if [[ "$ORDINARY_ALL" == true ]]; then
+    ordinary_stage acceptance
+    ORDINARY_REASON=release_readback_failed
+    ordinary_verify_published || die 'complete release readback failed'
+    ORDINARY_REASON=http_acceptance_failed
+    ordinary_verify_http || die 'configured HTTP entrance rejected release acceptance'
   fi
   log 'component=all complete Helm release manifest consolidated'
 fi

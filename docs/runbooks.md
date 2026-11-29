@@ -909,7 +909,10 @@ bash scripts/deploy-truenas-k3s.sh
 
 #### 组件化部署（TrueNAS k3s）
 
-同一 Helm release 支持一键和分项操作，组件依赖固定为：
+同一 Helm release 支持普通全量和分项操作。普通 `all` 沿用对应目标、受审提交及完整 values 的发布授权。
+已有完整且健康的 release 只有在现场无漂移、候选只改两处应用镜像、数据库处于候选唯一 Alembic head
+且迁移材料一致时才走一次禁用 hooks 的完整更新。经授权的首次安装、经审阅的前向迁移和其他受审配置
+变更继续满足原有备份、恢复验证及审批条件，并按以下组件依赖执行：
 
 ```text
 postgresql（namespace + existingSecret + PostgreSQL StatefulSet/PVC/Service） -> schema migration（Alembic Job） -> service（Deployment/Service/Ingress）
@@ -922,7 +925,7 @@ claim；旧 SQLite claim 仅作为迁移输入保留。不要让 Dashboard 或�
 组件操作中删除、替换、扩容或重新绑定 PostgreSQL claim。
 
 ```bash
-# 一键：database -> service，再以完整 component=all packet 收敛 release
+# 一键：按证据选择完整镜像更新或组件流程
 bash scripts/deploy-truenas-k3s.sh --env-file deploy/truenas/deploy.env --component all
 # 只处理存储契约；existingClaim 只读验证，chart-managed PVC 才允许首次创建
 bash scripts/deploy-truenas-k3s.sh --env-file deploy/truenas/deploy.env --component database
@@ -932,15 +935,23 @@ bash scripts/deploy-truenas-k3s.sh --env-file deploy/truenas/deploy.env --compon
 
 `service` 在写入前必须观察到 namespace、PostgreSQL StatefulSet/Service 就绪、数据库 PVC
 为 `Bound` 和目标镜像。任一依赖失败都在
-后续写入前返回非零。`all` 按上述顺序逐组件执行，输出每个组件的 `completed`/`failed`
-状态和唯一重试目标；前一组件成功后即使后一组件失败，也保留 PVC 和已成功资源。`database` 阶段的 render
-必须只有精确的 `a-stock-schema-migration` Job，命令为 `alembic upgrade head`，`database.schemaEnabled=true`
-且 legacy SQLite `database.migration.enabled=false`。本合同中的“一次”限定为一次 hook-enabled Helm upgrade
-和一次 schema-hook execution，不表示组件化发布总共只有一个 Helm revision：`--component all` 仍按
-database → service → final full-release convergence 推进，只有 database write 允许 hooks，service write 与
-最终 full-release write 都必须传入 `--no-hooks`；任一步失败即停止，不能进入后一阶段。成功并自动清理后
-才能 rollout service；发布前和成功后 namespace Job 都必须为空。hook 失败时停止后续阶段并保留失败 Job
-与安全诊断，不得删除证据来满足 absent 检查。
+后续写入前返回非零。组件路径按上述顺序执行，输出每个组件的 `completed`/`failed` 状态。
+前一组件成功后即使后一组件失败，也保留 PVC 和已成功资源。`database` 阶段的 render 必须只有精确的
+`a-stock-schema-migration` Job，命令为 `alembic upgrade head`，`database.schemaEnabled=true` 且 legacy
+SQLite `database.migration.enabled=false`。组件路径只有 database write 允许 hooks，service write 与最终
+full-release write 都传入 `--no-hooks`。成功并自动清理后才能 rollout service。发布前和成功后 namespace
+Job 都必须为空。任一步失败即停止，保留失败 Job 与脱敏诊断。
+
+普通 `all` 的终态 JSON 回执包含路径、目标产物、可得的 Helm revision、验收结果、耗时、归档字节数及
+仓库外私有日志路径。标准输出仅含这一条 JSON。`write_state` 为 `not_written`、`unknown` 或 `written`，
+退出码和 `acceptance` 字段给出验收结果。日志在系统临时目录下的独立 `0700` 目录，文件权限为 `0600`，
+记录阶段、耗时和固定失败原因。验收读取完整 stored/live release、Ready Pod 镜像、PostgreSQL revision、PVC/Secret
+身份与 Job/CronJob 状态，并对 LAN 和已配置的 Tailscale 首页与健康地址执行有界 GET。LAN 默认取受审
+NodePort 或 Ingress。需要覆盖时在私有环境文件设置 `DEPLOY_LAN_BASE_URL`。配置了 Tailscale 看板时设置
+`DEPLOY_TAILSCALE_BASE_URL` 为实际 HTTP(S) origin。省略该变量会在回执中记录 `not_configured`。
+每条 GET 默认最多 5 秒和 64 KiB，不跟随重定向。写入状态未知时先只读确认实际 Helm revision、部署状态和
+数据库版本；写后验收失败时保留现场，
+依回执与私有日志定位故障，再按既有授权流程评估重试或回退。
 
 所有普通组件都在 build 和 Helm write 前检查 stored manifest 与两个 former live identity；发现任一
 active/suspended CronJob 或无法确定状态即停止，不提供 mutation/cleanup。回滚使用受审 rollback commit 和新的
@@ -1012,7 +1023,7 @@ ACL 证据时只能把边界描述为“所有可路由网络”。
 
 发布前对 PostgreSQL 执行 `pg_dump --format=custom`（必要时配合受控物理备份），记录数据库 Service、PVC UID/PV、备份路径、SHA-256、schema 版本和恢复演练结果；旧 SQLite before-image 仅在迁移窗口按 `sqlite3.Connection.backup()` 创建。对现场捕获的当前 values 与候选执行 Helm diff，任何 PostgreSQL PVC 删除/替换、Secret 漂移或不变量变化都必须停止发布。
 
-发布只能在单独批准的维护窗口执行一次受审 `--component all` 工作流：database Helm write 等待 PostgreSQL
+需要执行迁移 hook 的维护发布只在单独批准的窗口执行一次受审 `--component all` 工作流。database Helm write 等待 PostgreSQL
 StatefulSet ready 和唯一 schema migration hook 成功，service Helm write 使用 `--no-hooks` 并等待单个 Dashboard
 Deployment ready，最终完整 release 收敛同样使用 `--no-hooks`，不得再次运行 migration。成功证据至少绑定冻结
 chart/values/render hash、唯一 hook-enabled database invocation、hook manifest 与 `alembic upgrade head` 命令、
