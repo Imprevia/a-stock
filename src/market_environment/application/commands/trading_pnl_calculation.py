@@ -7,7 +7,7 @@ from time import monotonic
 from uuid import uuid4
 
 from ...domain.models.trading_pnl import EvidenceBatch
-from ..ports.trading_pnl import PnlMarketEvidenceError
+from ..ports.trading_pnl import ACTION_REVIEW_REASONS, PnlMarketEvidenceError
 from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl import PnlCommandError, save_evidence
 from .trading_pnl_backfill import HISTORY_PHASE_SECONDS, TradingPnlBackfill, _missing_sessions, _new_sessions
@@ -113,9 +113,14 @@ class TradingPnlCalculation:
                 result = _result("waiting-settlement", start, None, revision)
                 repo.finish_calculation(batch_id, result)
                 return result
+            reviewed = {}
+            if scheduled and (opening := state["opening_date"]):
+                for issue in repo.recent_calculation_issues(revision, opening, cutoff):
+                    if issue["security"] and issue["reason"] in ACTION_REVIEW_REASONS:
+                        reviewed[date.fromisoformat(issue["date"]), issue["security"]] = issue["reason"]
             repo.claim_calculation(batch_id, token, _result("running", start, None, revision))
         try:
-            return self._calculate(batch_id, token, start, cutoff, revision, scheduled=scheduled)
+            return self._calculate(batch_id, token, start, cutoff, revision, reviewed, scheduled=scheduled)
         except PnlCommandError as exc:
             if exc.status != 409:
                 raise
@@ -151,12 +156,14 @@ class TradingPnlCalculation:
         return state
 
     def _calculate(self, batch_id: str, token: str, start: date, cutoff: date, revision: int,
-                   *, scheduled: bool = False) -> dict:
+                   reviewed: dict[tuple[date, str], str], *, scheduled: bool = False) -> dict:
         with self.store() as repo:
             opening = repo.state()["opening_date"]
             evidence_start = replay_start(repo, start)
             if opening is None or evidence_start is None:
                 raise PnlCommandError("请先确认期初", 409)
+            if retry_from := repo.retryable_evidence_start(evidence_start):
+                evidence_start = max(opening + timedelta(days=1), replay_start(repo, retry_from) or retry_from)
             local = self.backfill._local_calendar(repo, evidence_start, cutoff)
         calendar_error = "fuyao-calendar-coverage"
         remote = ()
@@ -178,8 +185,7 @@ class TradingPnlCalculation:
                        and local[day].is_session), default=None)
             unverified = [{"date": day.isoformat(), "reason": calendar_error}
                           for day in day_range(evidence_start, cutoff)
-                          if (end is None or day > end) and not calendar.closed(day)
-                          and not calendar.resolution(day).sufficient]
+                          if not calendar.closed(day) and not calendar.resolution(day).sufficient]
             if end is None:
                 if scheduled:
                     return self._finish_scheduled(repo, batch_id, cutoff, revision,
@@ -196,8 +202,12 @@ class TradingPnlCalculation:
             start_state = _result("running", start, end, revision)
             repo.claim_calculation(batch_id, token, start_state)
             action_dates = defaultdict(list)
+            review_issues = []
             for day, security in sorted(missing_actions(repo, evidence_start, end)):
-                action_dates[security].append(day)
+                if reason := reviewed.get((day, security)):
+                    review_issues.append({"date": day.isoformat(), "security": security, "reason": reason})
+                else:
+                    action_dates[security].append(day)
             cached = {
                 security: {day: repo.action_issue(day, security) for day in dates}
                 for security, dates in action_dates.items()
@@ -216,12 +226,13 @@ class TradingPnlCalculation:
                 revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
             days = self.queries.range_summary(repo, state, start, end)
             remaining_prices = self.queries.missing_prices(repo, evidence_start, end, include_unverified=False)
-            missing = _issues(days, [*unverified, *action_failures, *(
+            missing = _issues(days, [*unverified, *review_issues, *action_failures, *(
                 {"date": day.isoformat(), "security": security,
                  "reason": price_failures.get((day, security), "fuyao-close-missing")}
                 for day, security in remaining_prices
             )])
             result = _result("partial" if missing else "complete", start, end, revision, missing)
+            result["evidence_start"] = evidence_start.isoformat()
             if scheduled:
                 result["market_version"] = self._market_version(repo, cutoff)
             repo.finish_calculation(batch_id, result)

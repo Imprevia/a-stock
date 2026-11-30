@@ -53,6 +53,10 @@ class LedgerDateRange(LedgerInput):
 class Coverage(LedgerDateRange):
     kind: Literal["complete", "no-trades"]
 
+class BatchCoverage(LedgerInput):
+    dates: Annotated[list[LedgerDate], Field(min_length=1, max_length=MAX_IMAGES * 120)]
+    revision: Annotated[int, Field(ge=0)]
+
 
 class Correction(LedgerInput):
     trade: Trade
@@ -177,6 +181,18 @@ def configure_opening(request: Request, data: Opening):
 @router.post("/coverage")
 def confirm_coverage(request: Request, data: Coverage):
     return _call(_service(request, write=True).cover, data.start, data.end, data.kind, data.revision)
+
+@router.get("/batches/{batch_id}/coverage")
+def batch_coverage(request: Request, batch_id: DraftId):
+    result = _call(_service(request).batch_coverage, batch_id)
+    if result is None:
+        raise HTTPException(404, "找不到有新增记录的入账批次")
+    return result
+
+
+@router.post("/batches/{batch_id}/coverage")
+def confirm_batch_coverage(request: Request, batch_id: DraftId, data: BatchCoverage):
+    return _call(_service(request, write=True).cover_batch, batch_id, data.dates, data.revision)
 
 
 @router.post("/funding")

@@ -416,6 +416,33 @@ class TradingPnlCommands:
             repo.set_revision(revision)
             return {"revision": revision, "confirmed_days": len(days)}
 
+    def cover_batch(self, batch_id: str, selected: list[date], expected: int) -> dict:
+        with self.store(write=True) as repo:
+            state = repo.state(lock=True)
+            if state["revision"] != expected:
+                raise PnlCommandError("台账已更新，请刷新后重新核对流水", 409)
+            allowed = repo.batch_trade_dates(batch_id)
+            if not allowed:
+                raise PnlCommandError("找不到有新增记录的入账批次", 404)
+            days = sorted(set(selected))
+            opening = state["opening_date"]
+            if not opening or any(day not in allowed or not opening < day <= self.today() for day in days):
+                raise PnlCommandError("所选日期须为本批期初之后已发生的交易日")
+            current = repo.coverage(days[0], days[-1])
+            pending = [day for day in days if day not in current]
+            if not pending:
+                return {"revision": expected, "confirmed_days": 0}
+            calendar = LocalSessions(repo.sessions(days[0] - timedelta(days=32), days[-1] + timedelta(days=32)))
+            if any(not calendar.resolution(day, require_previous=False).sufficient for day in pending):
+                raise PnlCommandError("所选日期中有交易日尚未核验，请先补齐交易日历")
+            revision = expected + 1
+            repo.put_coverage(pending, "complete")
+            rebuild(repo, pending[0], revision)
+            repo.audit(revision, {"kind": "complete", "batch_id": batch_id,
+                                  "dates": [day.isoformat() for day in pending]})
+            repo.set_revision(revision)
+            return {"revision": revision, "confirmed_days": len(pending)}
+
     def correct(self, identifier: int, trade: Trade, expected: int, keep_distinct: bool) -> dict:
         with self.store(write=True) as repo:
             state = repo.state(lock=True)

@@ -4,6 +4,8 @@
 
 截图结算金额由草稿命令和交易模型校验，成交费用在领域层汇总，月历与明细共用只读证据查询。对应验收见 [截图结算金额与盈亏执行计划](exec-plans/active/fix-trading-pnl-screenshot-settlement.md)。
 
+盈亏恢复涉及计算命令、持仓投影、本地查询、台账 API 和 Vue 入账结果及月历。对应验收见[连续性恢复执行计划](exec-plans/active/restore-trading-pnl-continuity.md)。
+
 盈亏日历的应用命令、只读查询、领域计算、PostgreSQL repository、Alembic 和 Vue 独立路由共同遵循 [个人交易盈亏日历规格](product-specs/trading-pnl-calendar.md)。修改台账、截图处理或估值口径时同步架构、运行手册及 `add-trading-pnl-calendar` active plan。
 
 Fuyao 历史行情补齐及流水重新确认见 [补齐执行计划](exec-plans/active/add-fuyao-trading-pnl-backfill.md)。显式补齐命令经应用端口使用共享 Fuyao 客户端，月历、日期明细和持仓投影继续读取本地证据。单股历史行情的响应校验与缺项诊断见[日线修复执行计划](exec-plans/active/fix-trading-pnl-fuyao-history.md)。入账后计算、公司行动和估算流程见[入账后计算执行计划](exec-plans/active/calculate-pnl-after-trade-import.md)。

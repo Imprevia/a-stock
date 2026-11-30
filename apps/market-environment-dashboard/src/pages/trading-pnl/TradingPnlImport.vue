@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, Upload } from 'lucide-vue-next'
 import { LEDGER_API, LedgerError, amount, calculationQuery, calculationRequest, errorMessage, issueLabel, ledgerRequest, statusLabel,
-  type CalculationResult, type Decision, type Draft, type DraftRow, type ImportResult, type TradeFields } from '../../trading-pnl'
+  type BatchCoverage, type CalculationResult, type Decision, type Draft, type DraftRow, type ImportResult, type TradeFields } from '../../trading-pnl'
 import TradeFieldsForm from './TradeFields.vue'
 import './trading-pnl.css'
 
@@ -31,6 +31,11 @@ const activeCalculation = computed(() => checking.value || (calculation.value?.s
 const imported = computed(() => result.value?.imported ?? [])
 const saved = computed(() => result.value?.saved ?? imported.value)
 const affectedDates = computed(() => [...new Set(saved.value.map(record => record.date))].sort())
+const coverage = ref<BatchCoverage | null>(null)
+const coverageDates = ref<string[]>([])
+const coverageBusy = ref(false)
+const coverageError = ref('')
+const coverageNotice = ref('')
 const resultLocation = computed(() => {
   const current = calculation.value
   if (!current?.end || (current.status !== 'complete' && current.status !== 'partial')) return null
@@ -51,12 +56,47 @@ onMounted(() => {
     const saved: ImportResult | null = JSON.parse(sessionStorage.getItem(resultStorageKey) ?? 'null')
     if (saved?.batch_id === batch.value) result.value = saved
   } catch { /* 批次状态仍可通过 API 恢复。 */ }
+  void loadCoverage()
   void checkCalculation(false)
 })
 onUnmounted(() => {
   disposed = true
   clearTimeout(pollTimer)
 })
+
+async function loadCoverage(): Promise<void> {
+  if (!batch.value) return
+  const currentBatch = batch.value
+  try {
+    const current = await ledgerRequest<BatchCoverage>(`/batches/${encodeURIComponent(currentBatch)}/coverage`)
+    if (!disposed && batch.value === currentBatch) {
+      coverage.value = current
+      coverageDates.value = []
+    }
+  } catch (reason) {
+    if (!disposed && batch.value === currentBatch) coverageError.value = errorMessage(reason)
+  }
+}
+
+async function confirmCoverage(): Promise<void> {
+  if (!batch.value || !coverage.value || !coverageDates.value.length || coverageBusy.value || activeCalculation.value) return
+  coverageBusy.value = true
+  coverageError.value = ''
+  coverageNotice.value = ''
+  try {
+    const saved = await ledgerRequest<{ confirmed_days: number }>(`/batches/${encodeURIComponent(batch.value)}/coverage`, {
+      revision: coverage.value.revision, dates: coverageDates.value,
+    })
+    coverageNotice.value = `已确认 ${saved.confirmed_days} 个交易日的流水。`
+    await loadCoverage()
+    if (calculation.value) await checkCalculation(false)
+  } catch (reason) {
+    coverageError.value = errorMessage(reason)
+    if (reason instanceof LedgerError && reason.status === 409) await loadCoverage()
+  } finally {
+    coverageBusy.value = false
+  }
+}
 
 async function applyCalculation(current: CalculationResult, openResult: boolean): Promise<void> {
   if (disposed) return
@@ -221,6 +261,11 @@ async function confirm(): Promise<void> {
       })
       result.value = confirmed
       batch.value = confirmed.batch_id ?? undefined
+      coverage.value = null
+      coverageDates.value = []
+      coverageError.value = ''
+      coverageNotice.value = ''
+      void loadCoverage()
       draft.value = null
       if (batch.value) {
         try {
@@ -297,7 +342,23 @@ function nameReviewLabel(review: NonNullable<DraftRow['name_review']>): string {
           {{ item.date }}<template v-if="item.security"> · {{ item.security }}</template> · {{ issueLabel(item.reason) }}
         </li>
       </ul>
-      <nav v-if="affectedDates.length" class="pnl-inline" aria-label="核对已入账流水">
+      <p v-if="coverageError" class="pnl-message pnl-error" role="alert">{{ coverageError }}
+        <button v-if="!coverage" type="button" class="pnl-button" @click="loadCoverage">重新读取</button>
+      </p>
+      <p v-if="coverageNotice" class="pnl-message" role="status">{{ coverageNotice }}</p>
+      <form v-if="coverage?.pending_dates.length" class="pnl-form pnl-coverage-review" @submit.prevent="confirmCoverage">
+        <h3>本批有 {{ coverage.pending_dates.length }} 个交易日待核对</h3>
+        <p>核对交易记录后，勾选已录全的日期。</p>
+        <div class="pnl-inline">
+          <label v-for="day in coverage.pending_dates" :key="day" class="pnl-coverage-date">
+            <input v-model="coverageDates" type="checkbox" :value="day" :aria-label="`选择 ${day}`" :disabled="coverageBusy" />
+            <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: day }, query: { ...returnQuery, batch } }">{{ day }}</RouterLink>
+          </label>
+        </div>
+        <button type="submit" class="pnl-button" :disabled="!coverageDates.length || coverageBusy || activeCalculation">确认所选日期流水已录全</button>
+      </form>
+      <p v-else-if="coverage && !coverageNotice" class="pnl-muted">本批涉及的交易日均已确认流水。</p>
+      <nav v-if="!coverage && affectedDates.length" class="pnl-inline" aria-label="核对已入账流水">
         <RouterLink v-for="affected in affectedDates" :key="affected" class="pnl-back"
           :to="{ name: 'trading-pnl-day', params: { date: affected }, query: returnQuery }">核对 {{ affected }} 流水</RouterLink>
       </nav>

@@ -643,6 +643,118 @@ class FixtureMarketEvidence:
         ) for day, price in self.prices.items() if start <= day <= end))
 
 
+def test_cross_month_holdings_gap_keeps_trades_and_funding_readable(ledger_db):
+    dates = ["2026-03-26", "2026-03-27", "2026-03-30", "2026-04-01"]
+    opening, bought, blocked, target = dates
+    market = FixtureMarketEvidence(dates)
+    client = ledger_client(ledger_db, source=market, settled=date.fromisoformat(target))
+    post(client, "/opening", {"date": opening, "positions": {}})
+    post(client, "/evidence", {
+        "sessions": [session(opening), session(bought, opening), session(blocked, bought),
+                     session("2026-03-31", is_session=False), session(target, blocked)],
+        "valuations": [valuation(bought, "100"),
+                       {**valuation(blocked, "101"), "actions_confirmed": False},
+                       valuation(target, "103")],
+    })
+    draft = upload(client, b"continuity-fixture")
+    confirm = confirmation(draft)
+    confirm["rows"][0]["fields"] = trade(date=bought).model_dump(mode="json")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", confirm)
+    post(client, "/funding", {"revision": saved["revision"], "opening_cash": "100000",
+                              "as_of": target, "net_funding": "0"})
+    computed = post(client, f"/calculations/{saved['batch_id']}", {})
+    assert computed["status"] == "partial"
+    before_read = market.calls.copy()
+    day = get(client, f"/days/{blocked}")
+    assert day["available_closes"][0]["close"] == "101"
+    assert day["pnl"] is None and day["estimated_pnl"] is None
+    assert get(client, f"/days/{bought}")["trades"][0]["id"] == saved["saved"][0]["id"]
+    month = get(client, "/months/2026-04")
+    target_day = next(row for row in month["days"] if row["date"] == target)
+    assert target_day["blocking_holdings_date"] == blocked
+    account = month["account_summary"]
+    assert (account["as_of"], account["opening_cash"], account["net_funding"]) == (target, "100000.00", "0.00")
+    assert account["holdings_gap"] == {"date": blocked, "issues": [f"missing-actions:{CODE}"]}
+    assert month["holdings_recovery"] == {"date": blocked, "affected_days": 1, "fixes": [
+        {"issue": f"missing-actions:{CODE}", "kind": "review"},
+    ]}
+    assert account["holdings_recovery"]["affected_days"] == 2
+    assert account["coverage_gap_date"] == bought
+    assert all(account[key]["amount"] is None for key in ("total_assets", "market_value", "total_pnl"))
+    assert market.calls == before_read
+
+    entitlements = {"valuations": [valuation(blocked, None, cash="20")]}
+    for _ in range(2):
+        post(client, "/evidence", entitlements)
+        restored = get(client, "/months/2026-04")
+        final = restored["account_summary"]
+        assert restored["holdings_recovery"] is None
+        assert final["holdings_recovery"] is None
+        assert final["total_pnl"]["amount"] == "500.00"
+        assert final["total_assets"]["amount"] == "100500.00"
+        assert final["market_value"]["amount"] == "10300.00"
+        assert all(final[key]["status"] == "estimated" for key in ("total_assets", "market_value", "total_pnl"))
+        assert next(row for row in restored["days"] if row["date"] == target)["estimated_pnl"] == "200.00"
+        assert get(client, f"/days/{target}")["estimated_pnl"] == "200.00"
+
+
+def test_calculation_retries_earlier_price_gap_and_preserves_verified_prices(ledger_db):
+    dates = ("2026-01-20", "2026-01-21", "2026-01-22", "2026-01-23", "2026-01-26")
+    _, bought, held, sold, target = (date.fromisoformat(day) for day in dates)
+    market = FixtureMarketEvidence(dates)
+    client = ledger_client(ledger_db, source=market, settled=target)
+    calc = client.app.state.container.commands.trading_pnl_calculation
+    post(client, "/opening", {"date": dates[0], "positions": {}})
+    post(client, "/evidence", {"sessions": [session(dates[0]), *[session(day, prior) for prior, day in zip(dates, dates[1:])]],
+                              "valuations": [valuation(dates[1], "100"), valuation(dates[2], None),
+                                             valuation(dates[3], "103"), valuation(dates[4], "106")]})
+    draft = upload(client, b"two-records")
+    data = confirmation(draft)
+    data["rows"][1]["fields"] = trade(date=sold, side="sell").model_dump(mode="json")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", data)
+    cover(client, bought.isoformat(), saved["revision"])
+
+    def rate_limited():
+        raise PnlMarketEvidenceError("fuyao-history-rate-limited")
+
+    market.before_history = rate_limited
+    first = calc.run_scheduled(held)
+    assert first["status"] == "partial"
+    assert {"date": held.isoformat(), "security": CODE, "reason": "fuyao-history-rate-limited"} in first["missing"]
+    market.calls.clear()
+    market.prices = {held: "101"}
+    market.before_history = lambda: None
+    second = calc.run_scheduled(target)
+    assert second["status"] == "complete"
+    assert market.calls == [(CODE, held.isoformat(), held.isoformat())]
+    assert get(client, f"/days/{bought}")["closing"][0]["close"] == "100"
+    assert get(client, f"/days/{sold}")["opening"][0]["close"] == "101"
+    assert get(client, f"/days/{target}")["estimated_pnl"] == "0.00"
+
+
+def test_batch_coverage_is_atomic_explicit_and_compatible_with_range_confirmation(ledger_db):
+    days = ["2026-01-29", "2026-01-30", "2026-02-02", "2026-02-03"]
+    client = ledger_client(ledger_db)
+    post(client, "/opening", {"date": days[0], "positions": {}})
+    post(client, "/evidence", {"sessions": [session(days[0]), *[session(day, prior) for prior, day in zip(days, days[1:])]]})
+    draft = upload(client, b"two-records")
+    data = confirmation(draft)
+    for index, day in enumerate((days[1], days[3])):
+        data["rows"][index]["fields"] = trade(date=day).model_dump(mode="json")
+    confirmed = post(client, f"/drafts/{draft['id']}/confirm", data)
+    path = f"/batches/{confirmed['batch_id']}/coverage"
+    assert get(client, path) == {"revision": confirmed["revision"], "pending_dates": [days[1], days[3]]}
+    post(client, path, {"dates": [days[1], days[2]], "revision": confirmed["revision"]}, 422)
+    assert get(client, f"/days/{days[1]}")["coverage"] is None
+    changed = post(client, path, {"dates": [days[3]], "revision": confirmed["revision"]})
+    assert changed["confirmed_days"] == 1
+    assert get(client, path) == {"revision": changed["revision"], "pending_dates": [days[1]]}
+    post(client, path, {"dates": [days[1]], "revision": confirmed["revision"]}, 409)
+    assert get(client, f"/days/{days[2]}")["coverage"] is None
+    cover(client, days[1], changed["revision"])
+    assert get(client, path)["pending_dates"] == []
+
+
 def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db):
     from concurrent.futures import Future
     from src.market_environment.application.commands import FullCollectionCommand, RecoverableCollectionSubmissionService

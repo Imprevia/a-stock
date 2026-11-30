@@ -27,7 +27,13 @@ export interface ImportedTrade {
 export interface ImportResult {
   batch_id: string | null
   imported: ImportedTrade[]
+  saved?: { id: number; date: string }[]
   skipped: unknown[]
+}
+
+export interface BatchCoverage {
+  revision: number
+  pending_dates: string[]
 }
 
 export interface CalculationResult {
@@ -69,6 +75,13 @@ export interface LedgerMonth {
   opening_date: string | null
   settled_through: string
   account_summary: AccountSummary
+  holdings_recovery?: HoldingsRecovery | null
+}
+
+export interface HoldingsRecovery {
+  date: string
+  affected_days: number
+  fixes: { issue: string; kind: 'retry' | 'review' }[]
 }
 
 interface AccountMetric {
@@ -86,6 +99,8 @@ export interface AccountSummary {
   market_value: AccountMetric
   total_pnl: AccountMetric
   holdings_gap?: { date: string; issues: string[] } | null
+  holdings_recovery?: HoldingsRecovery | null
+  coverage_gap_date?: string | null
 }
 
 export interface MarketBackfillResult {

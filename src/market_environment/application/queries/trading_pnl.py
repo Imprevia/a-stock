@@ -11,7 +11,7 @@ from typing import Mapping
 
 from ...domain.analysis.trading_pnl import ZERO, money, value_positions
 from ...trading_sessions import TradingDayResolver, validate_actual_session_date
-from ..ports.trading_pnl import TradingPnlRepository, TradingPnlStore
+from ..ports.trading_pnl import RETRYABLE_PNL_REASONS, TradingPnlRepository, TradingPnlStore
 
 
 class LocalSessions:
@@ -49,6 +49,14 @@ class TradingPnlQueries:
         self.today = today
         self.settled_through = settled_through or today
 
+    def batch_coverage(self, batch_id: str) -> dict | None:
+        with self.store() as repo:
+            affected = sorted(repo.batch_trade_dates(batch_id))
+            if not affected:
+                return None
+            coverage = repo.coverage(affected[0], affected[-1])
+            return {"revision": repo.state()["revision"], "pending_dates": [day for day in affected if day not in coverage]}
+
     def month(self, year: int, month: int) -> dict:
         start = date(year, month, 1)
         end = start.replace(day=monthrange(year, month)[1])
@@ -60,9 +68,16 @@ class TradingPnlQueries:
                 day["has_recorded_fills"] = day["date"] in filled_dates
             settled_through = self.settled_through()
             summary = self.account_summary(repo, state, min(self.today(), settled_through))
+            first_blocked = next((day for day in days if day["status"] == "insufficient" and day["blocking_holdings_date"]), None)
+            recovery = None
+            if first_blocked:
+                blocker = first_blocked["blocking_holdings_date"]
+                affected = sum(day["status"] == "insufficient" and day["blocking_holdings_date"] == blocker for day in days)
+                recovery = self._recovery(repo, state["revision"], blocker,
+                                          first_blocked["blocking_holdings_issues"], affected)
             return {"month": start.strftime("%Y-%m"), "days": days, "revision": state["revision"],
                     "opening_date": state["opening_date"], "opening_positions": state["opening_positions"],
-                    "settled_through": settled_through, "account_summary": summary}
+                    "settled_through": settled_through, "account_summary": summary, "holdings_recovery": recovery}
 
     def account_summary(self, repo: TradingPnlRepository, state, cutoff: date) -> dict:
         opening = state["opening_date"]
@@ -121,6 +136,12 @@ class TradingPnlQueries:
             close_issues = [issue for issue in holding_issues if issue.startswith("missing-close:")]
             if close_issues:
                 blocker = {"date": target, "issues": close_issues}
+        recovery = None
+        if blocker:
+            blocked_date = blocker["date"]
+            affected = sum(row.get("blocking_holdings_date") == blocked_date.isoformat()
+                           and not calendar.closed(day) for day, row in rows.items())
+            recovery = self._recovery(repo, state["revision"], blocked_date, blocker["issues"], affected or 1)
         return {
             "as_of": target, "latest_verified": latest_verified,
             "opening_cash": money(opening_cash) if opening_cash is not None else None,
@@ -129,7 +150,26 @@ class TradingPnlQueries:
             "market_value": self._account_metric(market_value, holding_issues, estimated),
             "total_pnl": self._account_metric(pnl, pnl_issues, estimated),
             "holdings_gap": blocker,
+            "holdings_recovery": recovery,
+            "coverage_gap_date": coverage_gap,
         }
+
+    @staticmethod
+    def _recovery(repo, revision: int, day: date, issues: list[str], affected: int) -> dict:
+        recorded = repo.recent_calculation_issues(revision, day, day)
+        fixes = []
+        for issue in issues:
+            kind, _, security = issue.partition(":")
+            relevant = {
+                "missing-actions": "fuyao-actions-", "missing-close": "fuyao-history-", "calendar-missing": "fuyao-calendar-",
+            }.get(kind)
+            alternatives = (row["reason"] for row in recorded
+                            if (row["security"] or "") == security.split(":")[-1])
+            retry = next((reason for reason in alternatives if relevant and reason in RETRYABLE_PNL_REASONS
+                          and (reason.startswith(relevant) or kind == "missing-close" and reason == "fuyao-batch-limit")), None)
+            fixes.append({"issue": f"{retry}:{security}".rstrip(":") if retry else issue,
+                          "kind": "retry" if retry else "review"})
+        return {"date": day, "affected_days": affected, "fixes": fixes}
 
     @staticmethod
     def _account_cash_change(calendar, rows, opening, target, estimated) -> tuple[Decimal, list[str]]:

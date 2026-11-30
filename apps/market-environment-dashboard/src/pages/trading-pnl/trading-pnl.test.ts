@@ -375,6 +375,7 @@ describe('入账批次计算', () => {
       if (url.endsWith('/drafts')) return response(draft)
       if (url.endsWith('/confirm')) return response({ ...imported, imported: [...imported.imported,
         { ...imported.imported[0], id: 10, date: '2026-02-03', side: 'sell' }], skipped: [{ date: '2026-01-05' }] })
+      if (url.endsWith('/coverage')) return response({ revision: 2, pending_dates: [date, '2026-02-03'] })
       if (url.includes('/months/')) return response({ ...january, month: url.split('/').at(-1) })
       expect(url).toBe(calculationPath)
       if (options?.method === 'POST') {
@@ -391,7 +392,7 @@ describe('入账批次计算', () => {
     await button(wrapper, '选择无疑问记录').trigger('click')
     await button(wrapper, '确认本批').trigger('click')
     await flushPromises()
-    expect(fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['drafts', 'confirm'])
+    expect(fetch.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual(['drafts', 'confirm', 'coverage'])
     expect(wrapper.get('[aria-label="已入账记录"]').text()).toMatch(/测试股票.*买入.*100.*98\.15.*2026-02-03.*卖出/)
     expect(wrapper.text()).toContain('新增 2 笔，跳过 1 笔')
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -426,6 +427,7 @@ describe('入账批次计算', () => {
     const fetch = vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith('/drafts')) return response(draft)
       if (url.endsWith('/confirm')) return response(imported)
+      if (url.endsWith('/coverage')) return response({ revision: 2, pending_dates: [date] })
       if (url.includes('/months/')) return response({ ...january, month: '2026-02' })
       expect(url).toBe(calculationPath)
       if (options?.method === 'POST' || ++statusReads === 1) throw new TypeError('网络中断')
@@ -453,6 +455,7 @@ describe('入账批次计算', () => {
     const fetch = vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith('/drafts')) return response(draft)
       if (url.endsWith('/confirm')) return response({ batch_id: null, imported: [], skipped: [{}] })
+      if (url.endsWith('/coverage')) return response({ revision: 2, pending_dates: [date] })
       expect(url).toBe(calculationPath)
       if (options?.method === 'POST') {
         return response(++attempts === 1
@@ -482,6 +485,30 @@ describe('入账批次计算', () => {
     expect(wrapper.text()).toContain('新增 0 笔，跳过 1 笔')
     expect(button(wrapper, '计算盈亏')).toBeUndefined()
     expect(fetch.mock.calls.filter(([url, options]) => url === calculationPath && options?.method === 'POST')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('刷新后读取当前待核日期，提交时只确认用户勾选的日期', async () => {
+    const later = '2026-02-03'
+    let saved = false
+    const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url === calculationPath) return response({ detail: '未计算' }, 404)
+      expect(url).toBe(`/api/trading-pnl/batches/${batch}/coverage`)
+      if (options?.method === 'POST') {
+        expect(JSON.parse(String(options.body))).toEqual({ revision: 4, dates: [later] })
+        saved = true
+        return response({ revision: 5, confirmed_days: 1 })
+      }
+      return response({ revision: saved ? 5 : 4, pending_dates: saved ? [date] : [date, later] })
+    })
+    vi.stubGlobal('fetch', fetch)
+    const { wrapper } = await page(`/trading-pnl/import?batch=${batch}`)
+    await wrapper.get(`[aria-label="选择 ${later}"]`).setValue(true)
+    await wrapper.get('.pnl-coverage-review').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已确认 1 个交易日的流水')
+    expect(wrapper.find(`[aria-label="选择 ${later}"]`).exists()).toBe(false)
+    expect(wrapper.get<HTMLInputElement>(`[aria-label="选择 ${date}"]`).element.checked).toBe(false)
     wrapper.unmount()
   })
 

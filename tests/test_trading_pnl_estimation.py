@@ -60,6 +60,9 @@ class Ledger:
     def action_issue(self, day, security):
         return self.action_reasons.get((day, security))
 
+    def recent_calculation_issues(self, revision, start, end):
+        return []
+
     def confirm_action(self, day):
         self.valuations_by_key[day, SECURITY] = ValuationEvidence(
             date=day, actual_date=day, security=SECURITY, actions_confirmed=True, source="confirmed evidence",

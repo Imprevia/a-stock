@@ -13,6 +13,7 @@ const coverageStart = ref('2026-01-21')
 const coverageEnd = ref('2026-01-21')
 const coverageKind = ref('complete')
 const evidence = ref<File | null>(null)
+const evidencePanel = ref<HTMLDetailsElement | null>(null)
 const month = computed(() => typeof route.query.month === 'string' && /^20\d{2}-(0[1-9]|1[0-2])$/.test(route.query.month)
   ? route.query.month : shanghaiDate().slice(0, 7))
 const resultQuery = computed(() => ({ ...calculationQuery(route.query), month: month.value }))
@@ -23,6 +24,7 @@ const account = computed(() => data.value?.account_summary)
 const monthBlocker = computed(() => data.value?.month === month.value
   ? data.value?.days.find(day => day.status === 'insufficient' && day.blocking_holdings_date)
   : undefined)
+const monthRecovery = computed(() => data.value?.month === month.value ? data.value.holdings_recovery : null)
 const metrics = [
   { key: 'total_assets', label: '总资产' },
   { key: 'market_value', label: '持股市值' },
@@ -51,6 +53,13 @@ let requestNumber = 0
 
 function tileLabel(day: DaySummary): string {
   return [`${day.date} ${dayPnlLabel(day)}`, recordedTradeLabel(day)].filter(Boolean).join(' · ')
+}
+
+function openEvidence(): void {
+  if (!evidencePanel.value) return
+  evidencePanel.value.open = true
+  evidencePanel.value.scrollIntoView({ block: 'nearest' })
+  evidencePanel.value.querySelector('input')?.focus({ preventScroll: true })
 }
 
 const marketBounds = computed(() => {
@@ -243,11 +252,29 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
             </dd>
           </div>
         </dl>
-        <p v-if="account.holdings_gap" class="pnl-muted">
+        <div v-if="account.holdings_recovery" class="pnl-message">
+          <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: account.holdings_recovery.date }, query: resultQuery }">
+            查看 {{ account.holdings_recovery.date }} 证据缺项
+          </RouterLink>
+          <p>影响 {{ account.holdings_recovery.affected_days }} 个已结算交易日</p>
+          <ul class="pnl-issues">
+            <li v-for="fix in account.holdings_recovery.fixes" :key="fix.issue">
+              {{ issueLabel(fix.issue) }} · {{ fix.kind === 'retry' ? '待盘后重试' : '待人工核对' }}
+            </li>
+          </ul>
+          <button v-if="account.holdings_recovery.fixes.some(fix => fix.kind === 'review')" type="button" class="pnl-button"
+            @click="openEvidence">补充已核验证据</button>
+        </div>
+        <p v-else-if="account.holdings_gap" class="pnl-muted">
           <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: account.holdings_gap.date }, query: resultQuery }">
             查看 {{ account.holdings_gap.date }} 证据缺项
           </RouterLink>
           <span> · {{ account.holdings_gap.issues.map(issueLabel).join('，') }}</span>
+        </p>
+        <p v-if="account.coverage_gap_date" class="pnl-muted">
+          <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: account.coverage_gap_date }, query: resultQuery }">
+            核对 {{ account.coverage_gap_date }} 起待确认的流水
+          </RouterLink>
         </p>
         <details v-if="data?.opening_date">
           <summary>确认资金</summary>
@@ -284,7 +311,20 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
         </RouterLink>
       </div>
       <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated')" class="pnl-muted">估算按已入账记录推算。无已入账成交时按零笔成交估算，交易流水待确认。</p>
-      <p v-if="monthBlocker?.blocking_holdings_date && monthBlocker.blocking_holdings_date !== account?.holdings_gap?.date" class="pnl-muted">
+      <div v-if="monthRecovery" class="pnl-message">
+        <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: monthRecovery.date }, query: resultQuery }">
+          查看 {{ monthRecovery.date }} 持仓缺项
+        </RouterLink>
+        <p>本月有 {{ monthRecovery.affected_days }} 个已结算交易日受影响</p>
+        <ul class="pnl-issues">
+          <li v-for="fix in monthRecovery.fixes" :key="fix.issue">
+            {{ issueLabel(fix.issue) }} · {{ fix.kind === 'retry' ? '待盘后重试' : '待人工核对' }}
+          </li>
+        </ul>
+        <button v-if="monthRecovery.fixes.some(fix => fix.kind === 'review')" type="button" class="pnl-button"
+          @click="openEvidence">补充已核验证据</button>
+      </div>
+      <p v-else-if="monthBlocker?.blocking_holdings_date && monthBlocker.blocking_holdings_date !== account?.holdings_gap?.date" class="pnl-muted">
         <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: monthBlocker.blocking_holdings_date }, query: resultQuery }">
           查看 {{ monthBlocker.blocking_holdings_date }} 持仓缺项
         </RouterLink>
@@ -325,7 +365,7 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
         </details>
       </template>
     </section>
-    <details class="pnl-panel">
+    <details ref="evidencePanel" class="pnl-panel">
       <summary>导入本地盘后证据</summary>
       <form class="pnl-form" @submit.prevent="uploadEvidence">
         <label>交易日历、收盘价或公司行动 JSON<input type="file" accept="application/json,.json" @change="evidence = ($event.target as HTMLInputElement).files?.[0] ?? null" /></label>

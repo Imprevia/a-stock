@@ -42,9 +42,9 @@ class ScheduledTradingPnl:
                 if day is None:
                     return
                 recovery = repo.recoverable_scheduled_dates(day)
-            self._calculate(day)
             for interrupted in recovery:
                 self._calculate(interrupted)
+            self._calculate(day)
         except Exception as exc:
             logger.warning("Scheduled P&L worker failed for run %s (%s)", run_id, type(exc).__name__)
 

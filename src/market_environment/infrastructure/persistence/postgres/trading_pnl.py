@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import ProgrammingError
 
+from ....application.ports.trading_pnl import RETRYABLE_PNL_REASONS
 from ....domain.models.trading_pnl import LedgerUnavailable, Opening, Trade, ValuationEvidence
 from .repositories import PostgresTradingSessionRepository
 
@@ -110,9 +111,13 @@ class PostgresTradingPnl:
               ON pnl.batch_id = 'scheduled:' || to_char(intent.as_of, 'YYYY-MM-DD')
             WHERE intent.as_of < :day AND market.status IN ('success', 'partial', 'failed')
               AND (pnl.expires_at IS NULL OR pnl.expires_at <= clock_timestamp())
-              AND (pnl.result IS NULL OR pnl.result->>'status' IN ('running', 'retry'))
-            ORDER BY intent.as_of DESC LIMIT 1
-        """, day=before)]
+              AND (pnl.result IS NULL OR pnl.result->>'status' IN ('running', 'retry')
+                   OR (pnl.result->>'status' = 'partial' AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(pnl.result->'missing') AS item
+                       WHERE item->>'reason' = ANY(:reasons)
+                   )))
+            ORDER BY intent.as_of LIMIT 1
+        """, day=before, reasons=sorted(RETRYABLE_PNL_REASONS))]
 
     def other_calculation_active(self, batch_id: str) -> bool:
         return self._one("""SELECT 1 FROM trading_pnl_calculations
@@ -134,6 +139,33 @@ class PostgresTradingPnl:
 
     def calculation_start(self) -> date | None:
         return self._one("SELECT min(start_date) AS day FROM trading_pnl_calculations WHERE horizon IS NOT NULL")["day"]
+
+    def batch_trade_dates(self, batch_id: str) -> set[date]:
+        rows = self._all("""
+            SELECT DISTINCT CAST(decision->'fields'->>'date' AS date) AS day
+            FROM trading_pnl_audit AS audit
+            CROSS JOIN LATERAL jsonb_array_elements(audit.data->'decisions') AS decision
+            WHERE audit.data->>'kind' = 'confirm' AND audit.data->>'batch_id' = :batch
+              AND decision ? 'trade_id'
+        """, batch=batch_id)
+        return {row["day"] for row in rows}
+
+    def retryable_evidence_start(self, before: date) -> date | None:
+        return self._one("""
+            SELECT min(CAST(item->>'date' AS date)) AS day
+            FROM trading_pnl_calculations AS calculation
+            CROSS JOIN LATERAL jsonb_array_elements(calculation.result->'missing') AS item
+            WHERE calculation.result->>'status' = 'partial'
+              AND item->>'date' < :before AND item->>'reason' = ANY(:reasons)
+              AND NOT EXISTS (
+                  SELECT 1 FROM trading_pnl_calculations AS updated
+                  WHERE updated.batch_id <> calculation.batch_id
+                    AND updated.result->>'status' = 'complete'
+                    AND CAST(updated.result->>'revision' AS integer) >= CAST(calculation.result->>'revision' AS integer)
+                    AND updated.result->>'evidence_start' <= item->>'date'
+                    AND updated.result->>'end' >= item->>'date'
+              )
+        """, before=before.isoformat(), reasons=sorted(RETRYABLE_PNL_REASONS))["day"]
 
     def claim_calculation(self, batch_id: str, token: str, result: dict) -> None:
         self._write("""UPDATE trading_pnl_calculations SET token=:token,
@@ -183,6 +215,16 @@ class PostgresTradingPnl:
         if row is None:
             return None
         return "fuyao-conflicting-action" if row["data"].get("conflict") else "fuyao-action-entitlement-unverified"
+
+    def recent_calculation_issues(self, revision: int, start: date, end: date):
+        return self._all("""
+            SELECT item->>'date' AS date, item->>'security' AS security, item->>'reason' AS reason
+            FROM trading_pnl_calculations AS calculation
+            CROSS JOIN LATERAL jsonb_array_elements(calculation.result->'missing') AS item
+            WHERE calculation.result->>'revision' = :revision
+              AND item->>'date' BETWEEN :start AND :end
+            ORDER BY calculation.start_date, calculation.horizon NULLS FIRST, calculation.batch_id
+        """, revision=str(revision), start=start.isoformat(), end=end.isoformat())
 
     def audit(self, revision: int, data: dict) -> None:
         self._write("INSERT INTO trading_pnl_audit(revision, data) VALUES (:revision, CAST(:data AS jsonb))",
