@@ -150,6 +150,32 @@ describe('盈亏日历', () => {
     wrapper.unmount()
   })
 
+  it('月历和明细分别展示待核覆盖、待核权益、可重试失败和已有报价', async () => {
+    const reasons = [
+      { issue: 'fuyao-action-coverage-unknown:000001.SZ', kind: 'review' },
+      { issue: 'fallback-action-entitlement-unverified:600000.SH', kind: 'review' },
+      { issue: 'fallback-actions-unavailable:603019.SH', kind: 'retry' },
+    ]
+    const issues = [...reasons.map(({ issue }) => `missing-actions:${issue.split(':')[1]}`),
+      ...reasons.map(({ issue }) => issue), 'coverage-unconfirmed']
+    const blocked = { ...day, status: 'insufficient', pnl: null, issues, blocking_holdings_date: date,
+      available_closes: [{ security: '000001.SZ', close: '10.12', source: '合成日线' }] }
+    const fetcher = vi.fn(async (url: string) => response(url.includes('/days/') ? blocked : {
+      ...january, days: [blocked], holdings_recovery: { date, affected_days: 1, fixes: reasons },
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    const { wrapper } = await page('/trading-pnl?month=2026-01')
+    expect(wrapper.text()).toContain('000001.SZ Fuyao 公司行动覆盖待核验 · 待人工核对')
+    expect(wrapper.text()).toContain('603019.SH 备用公司行动来源暂不可用')
+    await wrapper.get('.pnl-day-tile').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('600000.SH 备用来源发现公司行动，实际权益待核验')
+    expect(wrapper.text()).toContain('交易流水待确认')
+    expect(wrapper.text()).toContain('000001.SZ · 10.12 · 合成日线')
+    expect(fetcher.mock.calls.every(([url]) => /\/(days|months)\//.test(url))).toBe(true)
+    wrapper.unmount()
+  })
+
   it('修正后重新核对，遇到重复冲突时呈现匹配并只发送一次确认', async () => {
     let confirmCount = 0
     let reviewCount = 0

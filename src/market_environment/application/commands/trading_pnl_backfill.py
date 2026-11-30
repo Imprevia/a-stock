@@ -138,15 +138,16 @@ class TradingPnlBackfill:
         return {"revision": revision, "status": status, "added": counts,
                 "remaining": remaining, "missing_closes": missing_closes}
 
-    def _fetch_prices(self, missing):
+    def _fetch_prices(self, missing, *, deadline=None, limit=MAX_VALUATIONS, priority=None):
         dates_by_security = defaultdict(list)
         for day, security in sorted(missing):
             dates_by_security[security].append(day)
         pending = []
         failures = {}
-        deadline = monotonic() + HISTORY_PHASE_SECONDS
-        for security, dates in dates_by_security.items():
-            if len(pending) == MAX_VALUATIONS or monotonic() >= deadline:
+        if deadline is None:
+            deadline = monotonic() + HISTORY_PHASE_SECONDS
+        for security, dates in sorted(dates_by_security.items(), key=lambda item: priority not in item[1]):
+            if len(pending) == limit or monotonic() >= deadline:
                 failures.update(((day, security), "fuyao-batch-limit") for day in dates)
                 continue
             try:
@@ -155,7 +156,7 @@ class TradingPnlBackfill:
                 failures.update(((day, security), exc.reason) for day in dates)
                 continue
             eligible = [row for row in found.values if row.security == security and (row.date, security) in missing]
-            room = MAX_VALUATIONS - len(pending)
+            room = limit - len(pending)
             failures.update(((row.date, security), "fuyao-batch-limit") for row in eligible[room:])
             failures.update(((day, security), "fuyao-invalid-history") for day in found.invalid_dates)
             pending.extend(eligible[:room])

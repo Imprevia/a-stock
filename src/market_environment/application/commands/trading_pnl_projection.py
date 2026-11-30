@@ -70,10 +70,10 @@ def rebuild(repo: TradingPnlRepository, dirty: date, revision: int) -> None:
         end = max(horizon, end or horizon)
     seed = _restore_seed(repo, start)
     # Check any unprojected sessions between the seed and the earliest changed date.
-    repo.reset_days((seed["as_of"] if seed else opening_date) + ONE_DAY)
-    if end is not None:
-        for day, row in _replay(repo, state, seed, end, horizon):
-            repo.put_day(day, revision, row)
+    rows = dict(_replay(repo, state, seed, end, horizon)) if end is not None else {}
+    repo.reset_days((seed["as_of"] if seed else opening_date) + ONE_DAY, keep=tuple(rows))
+    for day, row in rows.items():
+        repo.put_day(day, revision, row)
 
 
 def _replay(

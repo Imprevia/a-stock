@@ -238,18 +238,28 @@ export function issueLabel(issue: string): string {
     'fuyao-actions-permission': 'Fuyao 公司行动凭据或权限有问题',
     'fuyao-actions-rate-limited': 'Fuyao 公司行动请求受限，请稍后重试',
     'fuyao-actions-batch-limit': '本轮已达公司行动查询上限，剩余数据可重试',
+    'fallback-action-coverage-unknown': '备用来源的公司行动覆盖待核验',
+    'fallback-action-entitlement-unverified': '备用来源发现公司行动，实际权益待核验',
+    'fallback-conflicting-action': '备用来源的公司行动记录存在冲突',
+    'fallback-invalid-actions': '备用来源的公司行动证据未通过校验',
+    'fallback-actions-unavailable': '备用公司行动来源暂不可用，待盘后重试',
   } as Record<string, string>)[key]
   if (!label) return issue
-  return first && /^fuyao-.*action/.test(key) ? `${first} ${label}` : label
+  return first && /^(fuyao|fallback)-.*action/.test(key) ? `${first} ${label}` : label
+}
+
+function actionIssueDetails(issues: string[]): string[] {
+  const detailed = new Set(issues.filter(issue => /^(fuyao|fallback)-.*action/.test(issue)).map(issue => issue.split(':')[1]))
+  return issues.filter(issue => !issue.startsWith('missing-actions:') || !detailed.has(issue.split(':')[1]))
 }
 
 export function dayIssueLabels(day: DaySummary): string[] {
-  const issues = day.issues.map(issueLabel)
+  const issues = actionIssueDetails(day.issues).map(issueLabel)
   if (day.blocking_coverage_date && day.blocking_coverage_date < day.date) {
     issues.push(issueLabel(`coverage-blocked:${day.blocking_coverage_date}`))
   }
   if (day.blocking_holdings_date && day.blocking_holdings_date < day.date) {
-    for (const issue of day.blocking_holdings_issues ?? []) {
+    for (const issue of actionIssueDetails(day.blocking_holdings_issues ?? [])) {
       issues.push(`${day.blocking_holdings_date} · ${issueLabel(issue)}`)
     }
   }

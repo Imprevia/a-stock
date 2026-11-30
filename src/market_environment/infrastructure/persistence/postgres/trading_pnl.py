@@ -109,9 +109,11 @@ class PostgresTradingPnl:
             JOIN collection_runs AS market USING(run_id)
             LEFT JOIN trading_pnl_calculations AS pnl
               ON pnl.batch_id = 'scheduled:' || to_char(intent.as_of, 'YYYY-MM-DD')
+            LEFT JOIN trading_pnl_days AS projected ON projected.as_of = intent.as_of
             WHERE intent.as_of < :day AND market.status IN ('success', 'partial', 'failed')
               AND (pnl.expires_at IS NULL OR pnl.expires_at <= clock_timestamp())
               AND (pnl.result IS NULL OR pnl.result->>'status' IN ('running', 'retry')
+                   OR projected.revision > CAST(pnl.result->>'revision' AS bigint)
                    OR (pnl.result->>'status' = 'partial' AND EXISTS (
                        SELECT 1 FROM jsonb_array_elements(pnl.result->'missing') AS item
                        WHERE item->>'reason' = ANY(:reasons)
@@ -225,6 +227,16 @@ class PostgresTradingPnl:
               AND item->>'date' BETWEEN :start AND :end
             ORDER BY calculation.start_date, calculation.horizon NULLS FIRST, calculation.batch_id
         """, revision=str(revision), start=start.isoformat(), end=end.isoformat())
+
+    def scheduled_calculation_issues(self, day: date):
+        return self._all("""
+            SELECT item->>'security' AS security, item->>'reason' AS reason
+            FROM trading_pnl_calculations AS calculation
+            CROSS JOIN LATERAL jsonb_array_elements(calculation.result->'missing') AS item
+            WHERE calculation.batch_id LIKE 'scheduled:%' AND item->>'date' = :day
+            ORDER BY CAST(calculation.result->>'revision' AS bigint) DESC,
+                     calculation.start_date DESC, calculation.horizon DESC NULLS LAST, calculation.batch_id
+        """, day=day.isoformat())
 
     def audit(self, revision: int, data: dict) -> None:
         self._write("INSERT INTO trading_pnl_audit(revision, data) VALUES (:revision, CAST(:data AS jsonb))",
@@ -415,9 +427,13 @@ class PostgresTradingPnl:
         return self._one("SELECT as_of, data FROM trading_pnl_days WHERE as_of < :before ORDER BY as_of DESC LIMIT 1",
                          before=before)
 
-    def reset_days(self, start: date) -> None:
-        self._write("DELETE FROM trading_pnl_days WHERE as_of >= :start", start=start)
+    def reset_days(self, start: date, *, keep) -> None:
+        self._write("DELETE FROM trading_pnl_days WHERE as_of >= :start AND NOT (as_of=ANY(:keep))",
+                    start=start, keep=list(keep))
 
     def put_day(self, day: date, revision: int, data: dict) -> None:
-        self._write("INSERT INTO trading_pnl_days(as_of, revision, data) VALUES (:day, :revision, CAST(:data AS jsonb))",
+        self._write("""INSERT INTO trading_pnl_days AS projected(as_of, revision, data)
+                    VALUES (:day, :revision, CAST(:data AS jsonb))
+                    ON CONFLICT (as_of) DO UPDATE SET revision=EXCLUDED.revision, data=EXCLUDED.data
+                    WHERE projected.data IS DISTINCT FROM EXCLUDED.data""",
                     day=day, revision=revision, data=_json(data))

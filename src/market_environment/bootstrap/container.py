@@ -36,6 +36,7 @@ from ..application.commands.trading_pnl import TradingPnlCommands
 from ..application.commands.trading_pnl_backfill import TradingPnlBackfill
 from ..application.commands.trading_pnl_calculation import TradingPnlCalculation
 from ..application.commands.scheduled_trading_pnl import ScheduledTradingPnl
+from ..application.ports.trading_pnl import PnlCorporateActionSource
 from ..application.queries.trading_pnl import TradingPnlQueries
 from ..domain.models import DATASET_IDS
 from ..infrastructure.collection import (
@@ -159,6 +160,7 @@ class ContainerAdapters:
     ths_commands: Any | None = None
     v2_queries: Any | None = None
     trading_pnl_store: Any | None = None
+    trading_pnl_action_fallback: PnlCorporateActionSource | None = None
     screenshot_recognizer: Any | None = None
 
 
@@ -469,12 +471,16 @@ def build_container(
             FuyaoMarketClient(transport_gateway=transport_gateway),
         ),
     ) if pnl_queries else None
-    pnl_calculation = TradingPnlCalculation(pnl_backfill) if pnl_backfill else None
+    pnl_calculation = TradingPnlCalculation(
+        pnl_backfill, action_fallback=adapters.trading_pnl_action_fallback,
+    ) if pnl_backfill else None
     scheduled_pnl = ScheduledTradingPnl(pnl_calculation, collection_queries) if pnl_calculation else None
+    if scheduled_pnl is not None:
+        collection_queries = CoordinatorCollectionQueryAdapter(coordinator, scheduled_pnl.status)
     reads = ReadDependencies(
         market_environment=RepositoryMarketEnvironmentQueryAdapter(repository),
         v2_market_environment=v2_queries,
-        collection=CoordinatorCollectionQueryAdapter(coordinator, scheduled_pnl.status if scheduled_pnl else None),
+        collection=collection_queries,
         timezone_preferences=TimezoneQueryAdapter(timezone_repository),
         ths_sectors=ths_queries,
         clock=clock,

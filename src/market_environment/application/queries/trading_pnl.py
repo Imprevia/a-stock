@@ -11,7 +11,12 @@ from typing import Mapping
 
 from ...domain.analysis.trading_pnl import ZERO, money, value_positions
 from ...trading_sessions import TradingDayResolver, validate_actual_session_date
-from ..ports.trading_pnl import RETRYABLE_PNL_REASONS, TradingPnlRepository, TradingPnlStore
+from ..ports.trading_pnl import (
+    ACTION_RETRY_REASONS, ACTION_REVIEW_REASONS, RETRYABLE_PNL_REASONS, TradingPnlRepository, TradingPnlStore,
+)
+
+
+ACTION_DIAGNOSTICS = ACTION_REVIEW_REASONS | ACTION_RETRY_REASONS
 
 
 class LocalSessions:
@@ -62,7 +67,7 @@ class TradingPnlQueries:
         end = start.replace(day=monthrange(year, month)[1])
         with self.store() as repo:
             state = repo.state()
-            days = self.range_summary(repo, state, start, end)
+            days = self.range_summary(repo, state, start, end, include_diagnostics=True)
             filled_dates = repo.filled_trade_dates(start, end)
             for day in days:
                 day["has_recorded_fills"] = day["date"] in filled_dates
@@ -123,14 +128,15 @@ class TradingPnlQueries:
         assets = None if asset_issues or market_value is None else market_value + cash_change + opening_cash + net_funding
         pnl_issues = [*holding_issues, *flow_issues, *initial_issues]
         pnl = None if pnl_issues or market_value is None or initial is None else market_value - initial + cash_change
-        blocker = self._holdings_gap(target_row, repo.action_issue)
+        action_issue = self._action_issue_lookup(repo)
+        blocker = self._holdings_gap(target_row, action_issue)
         if blocker is None and closing is None:
             for day, row in rows.items():
                 issues = [issue for issue in row["issues"] if issue.partition(":")[0] in (
                     "missing-actions", "negative-position", "order-conflict", "calendar-missing",
                 )]
                 if issues:
-                    blocker = {"date": day, "issues": self._describe_issues(day, issues, repo.action_issue)}
+                    blocker = {"date": day, "issues": self._describe_issues(day, issues, action_issue)}
                     break
         if blocker is None:
             close_issues = [issue for issue in holding_issues if issue.startswith("missing-close:")]
@@ -155,11 +161,35 @@ class TradingPnlQueries:
         }
 
     @staticmethod
+    def _action_issue_lookup(repo):
+        @cache
+        def diagnostics(day):
+            by_security = {}
+            for row in repo.scheduled_calculation_issues(day):
+                if row["reason"] in ACTION_DIAGNOSTICS:
+                    by_security.setdefault(row["security"], row["reason"])
+            return by_security
+
+        @cache
+        def lookup(day, security):
+            return repo.action_issue(day, security) or diagnostics(day).get(security)
+
+        return lookup
+
+    @staticmethod
     def _recovery(repo, revision: int, day: date, issues: list[str], affected: int) -> dict:
         recorded = repo.recent_calculation_issues(revision, day, day)
+        actions = {security: kind for kind, _, security in (issue.partition(":") for issue in issues)
+                   if kind in ACTION_DIAGNOSTICS and f"missing-actions:{security}" in issues}
         fixes = []
         for issue in issues:
             kind, _, security = issue.partition(":")
+            if kind in ACTION_DIAGNOSTICS and security in actions:
+                continue
+            if kind == "missing-actions" and security in actions:
+                reason = actions[security]
+                fixes.append({"issue": f"{reason}:{security}", "kind": "retry" if reason in ACTION_RETRY_REASONS else "review"})
+                continue
             relevant = {
                 "missing-actions": "fuyao-actions-", "missing-close": "fuyao-history-", "calendar-missing": "fuyao-calendar-",
             }.get(kind)
@@ -200,7 +230,7 @@ class TradingPnlQueries:
                 "issues": ["coverage-unconfirmed"] if estimated else []}
 
     def range_summary(self, repo: TradingPnlRepository, state, start: date, end: date, *,
-                      projections: Mapping[date, dict] | None = None) -> list[dict]:
+                      projections: Mapping[date, dict] | None = None, include_diagnostics: bool = False) -> list[dict]:
         calendar = LocalSessions(repo.sessions(start - timedelta(days=32), end + timedelta(days=32)))
         if projections is None:
             rows = {row["as_of"]: row["data"] for row in repo.days(start, end)}
@@ -209,7 +239,7 @@ class TradingPnlQueries:
             rows = {day: row for day, row in projections.items() if start <= day <= end}
             estimate_range = (start, end)
         prices = self._prices(repo, rows, start, end)
-        action_issue = cache(repo.action_issue)
+        action_issue = self._action_issue_lookup(repo) if include_diagnostics else cache(repo.action_issue)
         keys = ("date", "status", "pnl", "estimated_pnl", "issues", "blocking_coverage_date",
                 "blocking_holdings_date", "blocking_holdings_issues")
         days = []
@@ -223,9 +253,19 @@ class TradingPnlQueries:
             state = repo.state()
             calendar = LocalSessions(repo.sessions(day - timedelta(days=32), day + timedelta(days=32)))
             rows = {row["as_of"]: row["data"] for row in repo.days(day, day)}
-            prices = self._prices(repo, rows, day, day)
+            candidates = self._valuation_securities(rows[day]) if day in rows else set()
+            keys = self._valuation_keys(rows) | {(day, security) for security in candidates}
+            prices = self._prices(repo, rows, day, day, keys=keys)
             estimate_range = (repo.calculation_start(), repo.calculation_horizon())
-            result = self._value(day, state, calendar, rows.get(day), prices, estimate_range, cache(repo.action_issue))
+            action_issue = self._action_issue_lookup(repo)
+            result = self._value(day, state, calendar, rows.get(day), prices, estimate_range, action_issue)
+            if result["components"] is not None:
+                displayed = {position["security"] for position in result["closing"]}
+                result["available_closes"] = [
+                    {"security": security, "close": format(prices[day, security]["close"], "f"),
+                     "source": prices[day, security]["source"]}
+                    for security in sorted(candidates - displayed) if (day, security) in prices
+                ]
             if result["blocking_coverage_date"] is None and "prior-holdings-unconfirmed" in result["issues"]:
                 result["blocking_coverage_date"] = repo.first_coverage_gap(day)
             records = repo.trades(day, day, limit=limit + 1, after=after)
@@ -284,11 +324,6 @@ class TradingPnlQueries:
         if usable_closing and row["closing"] is not None:
             after, result["closing"], problems = value_positions(day, row["closing"], prices)
             issues.extend(problems)
-        else:
-            result["available_closes"] = [
-                {"security": security, "close": format(prices[day, security]["close"], "f"), "source": prices[day, security]["source"]}
-                for security in sorted(self._valuation_securities(row)) if (day, security) in prices
-            ]
         result.update(previous_date=previous_date, executions=row["executions"], actions=row["actions"], issues=issues)
         result["components"] = {
             "opening_value": money(before) if before is not None else None,

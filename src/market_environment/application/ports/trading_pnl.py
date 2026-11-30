@@ -11,13 +11,18 @@ from ...domain.models.trading_pnl import EvidenceBatch, Opening, Trade, Valuatio
 
 Row = Mapping[str, Any]
 
-RETRYABLE_PNL_REASONS = frozenset({
-    "fuyao-calendar-unavailable", "fuyao-history-rate-limited", "fuyao-history-unavailable",
-    "fuyao-actions-rate-limited", "fuyao-actions-unavailable", "fuyao-actions-batch-limit", "fuyao-batch-limit",
+ACTION_RETRY_REASONS = frozenset({
+    "fuyao-actions-rate-limited", "fuyao-actions-unavailable", "fuyao-actions-batch-limit",
+    "fallback-actions-unavailable",
 })
+RETRYABLE_PNL_REASONS = ACTION_RETRY_REASONS | {
+    "fuyao-calendar-unavailable", "fuyao-history-rate-limited", "fuyao-history-unavailable", "fuyao-batch-limit",
+}
 ACTION_REVIEW_REASONS = frozenset({
     "fuyao-action-coverage-unknown", "fuyao-action-entitlement-unverified", "fuyao-conflicting-action",
     "fuyao-actions-permission", "fuyao-actions-rejected", "fuyao-invalid-actions",
+    "fallback-action-coverage-unknown", "fallback-action-entitlement-unverified", "fallback-conflicting-action",
+    "fallback-invalid-actions",
 })
 
 class PnlMarketEvidenceError(RuntimeError):
@@ -47,6 +52,8 @@ class PnlCorporateActions:
     source: str
     events: tuple[PnlCorporateAction, ...]
     conflicts: frozenset[date] = frozenset()
+    # Only a source with a validated coverage contract can assert these dates.
+    verified_no_event: frozenset[date] = frozenset()
 
     def missing_reason(self, day: date) -> str:
         if day in self.conflicts:
@@ -56,10 +63,13 @@ class PnlCorporateActions:
         return "fuyao-action-coverage-unknown"
 
 
-class PnlMarketEvidenceSource(Protocol):
+class PnlCorporateActionSource(Protocol):
+    def corporate_actions(self, security: str, start: date, end: date) -> PnlCorporateActions: ...
+
+
+class PnlMarketEvidenceSource(PnlCorporateActionSource, Protocol):
     def trading_days(self) -> tuple[date, ...]: ...
     def closes(self, security: str, start: date, end: date) -> PnlHistory: ...
-    def corporate_actions(self, security: str, start: date, end: date) -> PnlCorporateActions: ...
 
 
 class RecognizedScreenshot(Protocol):
@@ -96,6 +106,7 @@ class TradingPnlRepository(Protocol):
     def cached_action_window(self, security: str, start: date, end: date) -> bool: ...
     def action_issue(self, day: date, security: str) -> str | None: ...
     def recent_calculation_issues(self, revision: int, start: date, end: date) -> Sequence[Row]: ...
+    def scheduled_calculation_issues(self, day: date) -> Sequence[Row]: ...
     def audit(self, revision: int, data: dict) -> None: ...
     def image_recognition_states(self, digests: list[str]) -> Mapping[str, Row]: ...
     def cached_image(self, digest: str) -> Row | None: ...
@@ -124,7 +135,7 @@ class TradingPnlRepository(Protocol):
     def days(self, start: date, end: date) -> Sequence[Row]: ...
     def first_coverage_gap(self, before: date) -> date | None: ...
     def latest_day(self, before: date) -> Row | None: ...
-    def reset_days(self, start: date) -> None: ...
+    def reset_days(self, start: date, *, keep: Sequence[date]) -> None: ...
     def put_day(self, day: date, revision: int, data: dict) -> None: ...
 
 

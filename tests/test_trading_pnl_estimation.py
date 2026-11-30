@@ -63,6 +63,9 @@ class Ledger:
     def recent_calculation_issues(self, revision, start, end):
         return []
 
+    def scheduled_calculation_issues(self, day):
+        return []
+
     def confirm_action(self, day):
         self.valuations_by_key[day, SECURITY] = ValuationEvidence(
             date=day, actual_date=day, security=SECURITY, actions_confirmed=True, source="confirmed evidence",
@@ -76,8 +79,8 @@ class Ledger:
         return min((day for day, row in self.rows.items() if day < before and "coverage-unconfirmed" in row["issues"]),
                    default=None)
 
-    def reset_days(self, start):
-        self.rows = {day: row for day, row in self.rows.items() if day < start}
+    def reset_days(self, start, *, keep):
+        self.rows = {day: row for day, row in self.rows.items() if day < start or day in keep}
 
     def put_day(self, day, revision, data):
         self.rows[day] = data

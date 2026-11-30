@@ -643,6 +643,118 @@ class FixtureMarketEvidence:
         ) for day, price in self.prices.items() if start <= day <= end))
 
 
+def test_scheduled_pnl_saves_candidate_closes_before_actions(ledger_db):
+    second, bought = "600000.SH", "000001.SZ"
+    opening, day = PREVIOUS.isoformat(), DAY.isoformat()
+    market = FixtureMarketEvidence([opening, day])
+    client = ledger_client(ledger_db, source=market, settled=DAY)
+    calculation = client.app.state.container.commands.trading_pnl_calculation
+    post(client, "/opening", {"date": opening, "positions": {CODE: 100, second: 100}})
+    post(client, "/evidence", {
+        "sessions": [session(opening), session(day, opening)],
+        "valuations": [valuation(opening, "100"), {**valuation(opening, "100"), "security": second}],
+    })
+
+    def confirm_trade(blob, key, **fields):
+        draft = upload(client, blob)
+        request = confirmation(draft, key)
+        request["rows"][0]["fields"] = trade(**fields).model_dump(mode="json")
+        post(client, f"/drafts/{draft['id']}/confirm", request)
+
+    confirm_trade(b"candidate-buy", "candidate_buy_first", security=bought)
+    confirm_trade(b"candidate-sell", "candidate_sell_first", side="sell", security=second)
+    market.prices[DAY] = "101"
+    original = market.closes
+
+    def closes(security, start, end):
+        result = original(security, start, end)
+        wrong_security = {**valuation(day, "999"), "security": "000002.SZ"}
+        wrong_day = {**valuation("2026-01-22", "999"), "security": security}
+        return PnlHistory((*result.values, ValuationEvidence.model_validate(wrong_security),
+                           ValuationEvidence.model_validate(wrong_day)))
+
+    market.closes = closes
+
+    def before_actions():
+        detail = get(client, f"/days/{day}")
+        assert {row["security"] for row in detail["available_closes"]} == {CODE, second, bought}
+        assert detail["estimated_pnl"] is None
+
+    market.before_actions = before_actions
+    assert calculation.run_scheduled(DAY)["status"] == "partial"
+    post(client, "/evidence", {
+        "valuations": [valuation(day, None), {**valuation(day, None), "security": second}],
+    })
+    detail = get(client, f"/days/{day}")
+    assert detail["status"] == "estimated"
+    assert {row["security"] for row in detail["closing"]} == {CODE, bought}
+    assert detail["components"]["closing_value"] == "20200.00"
+    assert [row["security"] for row in detail["available_closes"]] == [second]
+    with calculation.store() as repo:
+        assert set(repo.valuations(DAY, date(2026, 1, 22))) == {(DAY, code) for code in (CODE, second, bought)}
+
+
+@pytest.mark.parametrize(("coverage", "reason"), [
+    ("verified", None),
+    ("empty", "fallback-action-coverage-unknown"),
+    ("stale", "fallback-invalid-actions"),
+    ("conflict", "fallback-conflicting-action"),
+    ("event", "fallback-action-entitlement-unverified"),
+    ("unavailable", "fallback-actions-unavailable"),
+    ("known-event", "fuyao-action-entitlement-unverified"),
+])
+def test_scheduled_pnl_requires_verified_fallback_coverage(ledger_db, coverage, reason):
+    opening, day = PREVIOUS.isoformat(), DAY.isoformat()
+    market = FixtureMarketEvidence([opening, day])
+    market.prices[DAY] = "101"
+    client = ledger_client(ledger_db, source=market, settled=DAY)
+    post(client, "/opening", {"date": opening, "positions": {CODE: 100}})
+    post(client, "/evidence", {"sessions": [session(opening), session(day, opening)],
+                               "valuations": [valuation(opening, "100")]})
+    primary = client.app.state.container.commands.trading_pnl_calculation
+    event = PnlCorporateAction(DAY, Decimal("0.50"), Decimal("0"))
+    if coverage == "known-event":
+        with primary.store(write=True) as repo:
+            repo.save_action_events(PnlCorporateActions(CODE, DAY, DAY, "primary fixture", (event,)))
+            repo.connection.execute(text("UPDATE trading_pnl_action_windows SET expires_at='2000-01-01'"))
+
+    def primary_actions():
+        raise PnlMarketEvidenceError("fuyao-action-coverage-unknown")
+
+    market.before_actions = primary_actions
+    fallback_calls = []
+
+    def fallback(security, start, end):
+        fallback_calls.append((security, start, end))
+        if coverage == "unavailable":
+            raise PnlMarketEvidenceError("fallback-actions-unavailable")
+        return PnlCorporateActions(
+            security, PREVIOUS if coverage == "stale" else start, end, "verified source fixture",
+            (event,) if coverage == "event" else (),
+            conflicts=frozenset({DAY}) if coverage == "conflict" else frozenset(),
+            verified_no_event=frozenset() if coverage == "empty" else frozenset({DAY}),
+        )
+
+    calculation = TradingPnlCalculation(primary.backfill, action_fallback=SimpleNamespace(corporate_actions=fallback))
+    result = calculation.run_scheduled(DAY)
+    detail = get(client, f"/days/{day}")
+    assert fallback_calls == [(CODE, DAY, DAY)]
+    if reason:
+        assert {"date": day, "reason": reason, "security": CODE} in result["missing"]
+        assert detail["estimated_pnl"] is None and detail["available_closes"][0]["close"] == "101"
+        assert f"{reason}:{CODE}" in detail["issues"]
+        month = get(client, "/months/2026-01")
+        assert month["holdings_recovery"]["fixes"] == [{
+            "issue": f"{reason}:{CODE}", "kind": "retry" if coverage == "unavailable" else "review",
+        }]
+    else:
+        assert result["status"] == "complete" and detail["estimated_pnl"] == "100.00"
+        assert detail["actions"] == [{"security": CODE, "share_delta": 0,
+                                      "cash_adjustment": "0.00", "source": "verified source fixture"}]
+        assert calculation.run_scheduled(DAY) == result
+        assert fallback_calls == [(CODE, DAY, DAY)]
+
+
 def test_cross_month_holdings_gap_keeps_trades_and_funding_readable(ledger_db):
     dates = ["2026-03-26", "2026-03-27", "2026-03-30", "2026-04-01"]
     opening, bought, blocked, target = dates
@@ -768,15 +880,18 @@ def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db
     from src.market_environment.interfaces.http.routers.collection import router as collection_router
 
     next_day = date(2026, 1, 22)
+    other_holding = "600001.SH"
     market = FixtureMarketEvidence([PREVIOUS.isoformat(), DAY.isoformat(), next_day.isoformat()])
     market.prices[DAY] = "101"
     client = ledger_client(ledger_db, source=market, settled=next_day)
-    post(client, "/opening", {"date": PREVIOUS.isoformat(), "positions": {CODE: 100}})
+    post(client, "/opening", {"date": PREVIOUS.isoformat(), "positions": {CODE: 100, other_holding: 100}})
     post(client, "/evidence", {
         "sessions": [session(PREVIOUS.isoformat()), session(DAY.isoformat(), PREVIOUS.isoformat()),
                      session(next_day.isoformat(), DAY.isoformat())],
         "valuations": [valuation(PREVIOUS.isoformat(), "100"), valuation(DAY.isoformat(), None, cash="3"),
-                       valuation(next_day.isoformat(), "103", cash="7")],
+                       valuation(next_day.isoformat(), "103", cash="7"),
+                       *({**valuation(day.isoformat(), "50"), "security": other_holding}
+                         for day in (PREVIOUS, DAY, next_day))],
     })
 
     connections = PostgresConnectionFactory(ledger_db)
@@ -878,6 +993,61 @@ def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db
     market.calls.clear()
     assert calc.run_scheduled(holiday)["status"] == "skipped"
     assert market.calls == []
+
+    # A late confirmation invalidates only the projected dates whose holdings actually changed.
+    bought_code, corrected_code = "000001.SZ", "600000.SH"
+    draft = upload(client, b"scheduled-late-buy")
+    data = confirmation(draft, "scheduled_late_buy_test")
+    bought_trade = trade(date=next_day, security=bought_code, settlement_amount="9820.00", settlement_source="user-confirmed")
+    data["rows"][0]["fields"] = bought_trade.model_dump(mode="json")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", data)
+    detail = get(client, f"/days/{next_day}")
+    assert detail["estimated_pnl"] is None
+    assert f"missing-close:{next_day}:{bought_code}" in detail["issues"]
+    with calc.store() as repo:
+        assert repo.recoverable_scheduled_dates(date(2026, 1, 26)) == [next_day]
+    market.prices[next_day] = "102"
+    trade_path = f"/trades/{saved['saved'][0]['id']}/correction"
+    revised = {}
+    same_settlement = bought_trade.model_copy(update={"price": Decimal("98.16"), "amount": Decimal("9816.00")})
+
+    def correct_during_price_fetch():
+        market.before_history = lambda: None
+        revised.update(post(client, trade_path, {
+            "revision": saved["revision"], "trade": same_settlement.model_dump(mode="json"),
+        }))
+
+    market.before_history = correct_during_price_fetch
+    assert dispatch("scheduled-ledger-test-second")["pnlCalculation"]["status"] == "retry"
+    with calc.store() as repo:
+        assert (next_day, bought_code) not in repo.valuations(next_day, next_day)
+    market.calls.clear()
+    assert dispatch("scheduled-ledger-test-second")["pnlCalculation"]["status"] == "complete"
+    assert market_calls == [first["runId"], second["runId"]]
+    assert market.calls == [(bought_code, next_day.isoformat(), next_day.isoformat())]
+    assert get(client, f"/days/{next_day}")["estimated_pnl"] == "587.00"
+
+    corrected = same_settlement.model_copy(update={"security": corrected_code})
+    post(client, trade_path, {
+        "revision": revised["revision"], "trade": corrected.model_dump(mode="json"),
+    })
+    later = date(2026, 1, 26)
+    post(client, "/evidence", {
+        "sessions": [session(later.isoformat(), next_day.isoformat())],
+        "valuations": [valuation(later.isoformat(), "104"),
+                       {**valuation(later.isoformat(), "104"), "security": corrected_code},
+                       {**valuation(later.isoformat(), "50"), "security": other_holding}],
+    })
+    calc.queries.settled_through = lambda: later
+    current = datetime(2026, 1, 26, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    market.prices[next_day] = "104"
+    market.calls.clear()
+    assert dispatch("scheduled-ledger-test-later")["pnlCalculation"]["status"] == "complete"
+    assert market.calls == [(corrected_code, next_day.isoformat(), next_day.isoformat())]
+    assert get(client, f"/days/{next_day}")["estimated_pnl"] == "787.00"
+    assert get(client, f"/days/{DAY}")["estimated_pnl"] == "103.00"
+    with calc.store() as repo:
+        assert repo.recoverable_scheduled_dates(later) == []
 
 
 def backfill(client, start, end=None, *, status=200, revision=None):
@@ -1007,6 +1177,18 @@ def test_fuyao_corporate_action_contract(variant, expected):
         assert event.per_share_bonus == Decimal("0.1")
     else:
         assert not result.events
+
+
+@pytest.mark.parametrize(("code", "reason"), [(3002, "fuyao-action-coverage-unknown"), (3003, "fuyao-actions-rejected")])
+def test_fuyao_corporate_action_distinguishes_coverage_from_rejection(code, reason, caplog):
+    def response(url, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: {"code": code, "data": {}})
+
+    adapter = FuyaoPnlMarketEvidence(FuyaoClient("fixture"),
+                                     FuyaoMarketClient("fixture", session=SimpleNamespace(get=response), max_retries=0))
+    with pytest.raises(PnlMarketEvidenceError, match=reason):
+        adapter.corporate_actions(CODE, DAY, DAY)
+    assert f"business_code={code}" in caplog.text
 
 
 def test_import_calculation_estimates_and_rebuilds_after_action_evidence(ledger_db):

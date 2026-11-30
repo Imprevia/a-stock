@@ -57,13 +57,14 @@ def _history_failure(exc: FuyaoMarketError) -> str:
 
 
 def _log_history_failure(
-    security: str, start: date, end: date, reason: str, diagnostic: FuyaoMarketDiagnostic | None
+    security: str, start: date, end: date, reason: str, diagnostic: FuyaoMarketDiagnostic | None,
+    *, operation: str = "history",
 ) -> None:
     diagnostic = diagnostic or FuyaoMarketDiagnostic()
     logger.warning(
-        "Fuyao ledger history failed security=%s start=%s end=%s reason=%s "
+        "Fuyao ledger %s failed security=%s start=%s end=%s reason=%s "
         "http_status=%s business_code=%s request_id_digest=%s",
-        security, start, end, reason, diagnostic.http_status, diagnostic.business_code, diagnostic.request_id_digest,
+        operation, security, start, end, reason, diagnostic.http_status, diagnostic.business_code, diagnostic.request_id_digest,
     )
 
 
@@ -135,7 +136,11 @@ class FuyaoPnlMarketEvidence:
                 "thscode": security, "from": start.isoformat(), "to": end.isoformat(),
             }, requested_date=end)
         except FuyaoMarketError as exc:
-            reason = _history_failure(exc).replace("history", "actions")
+            if exc.diagnostic is not None and exc.diagnostic.business_code == 3002:
+                reason = "fuyao-action-coverage-unknown"
+            else:
+                reason = _history_failure(exc).replace("history", "actions")
+            _log_history_failure(security, start, end, reason, exc.diagnostic, operation="actions")
             raise PnlMarketEvidenceError(reason) from exc
 
         data = response.data

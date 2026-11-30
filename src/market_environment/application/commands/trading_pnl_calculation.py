@@ -6,11 +6,11 @@ from datetime import date, timedelta
 from time import monotonic
 from uuid import uuid4
 
-from ...domain.models.trading_pnl import EvidenceBatch
-from ..ports.trading_pnl import ACTION_REVIEW_REASONS, PnlMarketEvidenceError
+from ...domain.models.trading_pnl import EvidenceBatch, ValuationEvidence
+from ..ports.trading_pnl import ACTION_REVIEW_REASONS, PnlCorporateActionSource, PnlMarketEvidenceError
 from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl import PnlCommandError, save_evidence
-from .trading_pnl_backfill import HISTORY_PHASE_SECONDS, TradingPnlBackfill, _missing_sessions, _new_sessions
+from .trading_pnl_backfill import HISTORY_PHASE_SECONDS, MAX_VALUATIONS, TradingPnlBackfill, _missing_sessions, _new_sessions
 from .trading_pnl_projection import missing_actions, rebuild, replay_start
 
 
@@ -42,11 +42,12 @@ def _issues(days, extra=()) -> list[dict]:
 
 
 class TradingPnlCalculation:
-    def __init__(self, backfill: TradingPnlBackfill) -> None:
+    def __init__(self, backfill: TradingPnlBackfill, *, action_fallback: PnlCorporateActionSource | None = None) -> None:
         self.backfill = backfill
         self.store = backfill.store
         self.source = backfill.source
         self.queries = backfill.queries
+        self.action_fallback = action_fallback
 
     def status(self, batch_id: str) -> dict:
         with self.store() as repo:
@@ -94,8 +95,12 @@ class TradingPnlCalculation:
             revision = state["revision"]
             if scheduled:
                 latest = run["result"] or {}
-                if (latest.get("status") in {"complete", "skipped"} and latest.get("revision") == revision
-                        and latest.get("market_version") == self._market_version(repo, cutoff)):
+                if latest.get("status") == "complete":
+                    projected = repo.days(cutoff, cutoff)
+                    if (projected and projected[0]["revision"] <= latest["revision"]
+                            and latest.get("market_version") == self._market_version(repo, cutoff)):
+                        return latest
+                if latest.get("status") == "skipped" and latest.get("revision") == revision:
                     return latest
                 opening = state["opening_date"]
                 calendar = LocalSessions(repo.sessions(cutoff - timedelta(days=32), cutoff + timedelta(days=32)))
@@ -117,6 +122,8 @@ class TradingPnlCalculation:
             if scheduled and (opening := state["opening_date"]):
                 for issue in repo.recent_calculation_issues(revision, opening, cutoff):
                     if issue["security"] and issue["reason"] in ACTION_REVIEW_REASONS:
+                        if self.action_fallback is not None and issue["reason"] == "fuyao-action-coverage-unknown":
+                            continue
                         reviewed[date.fromisoformat(issue["date"]), issue["security"]] = issue["reason"]
             repo.claim_calculation(batch_id, token, _result("running", start, None, revision))
         try:
@@ -213,19 +220,45 @@ class TradingPnlCalculation:
                 for security, dates in action_dates.items()
                 if repo.cached_action_window(security, dates[0], dates[-1])
             }
-        actions, action_failures = self._fetch_actions(action_dates, cached)
+            missing_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled)
+        price_deadline = monotonic() + HISTORY_PHASE_SECONDS
+        pending, price_failures = self.backfill._fetch_prices(missing_prices, deadline=price_deadline,
+                                                            priority=end if scheduled else None)
+        if pending:
+            with self.store(write=True) as repo:
+                self._check(repo, batch_id, token, revision)
+                revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
+                repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
+        actions, verified, action_failures = self._fetch_actions(action_dates, cached, scheduled=scheduled)
         with self.store(write=True) as repo:
             self._check(repo, batch_id, token, revision)
             for window in actions:
                 repo.save_action_events(window)
-            missing_prices = self.queries.missing_prices(repo, evidence_start, end, include_unverified=False)
-        pending, price_failures = self.backfill._fetch_prices(missing_prices)
+            confirmations = []
+            for value in verified:
+                if reason := repo.action_issue(value.date, value.security):
+                    action_failures.append({"date": value.date.isoformat(), "security": value.security, "reason": reason})
+                else:
+                    confirmations.append(value)
+            for offset in range(0, len(confirmations), MAX_VALUATIONS):
+                batch = EvidenceBatch(valuations=confirmations[offset:offset + MAX_VALUATIONS])
+                revision = save_evidence(repo, batch, revision, "verified-action-coverage")
+            if confirmations:
+                repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
+            new_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled) - missing_prices
+        if new_prices:
+            extra, failures = self.backfill._fetch_prices(new_prices, deadline=price_deadline,
+                                                          limit=MAX_VALUATIONS - len(pending), priority=end)
+            price_failures.update(failures)
+        else:
+            extra = []
         with self.store(write=True) as repo:
             state = self._check(repo, batch_id, token, revision)
-            if pending:
-                revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
+            if extra:
+                revision = save_evidence(repo, EvidenceBatch(valuations=extra), revision, "fuyao-closes")
+                state = repo.state()
             days = self.queries.range_summary(repo, state, start, end)
-            remaining_prices = self.queries.missing_prices(repo, evidence_start, end, include_unverified=False)
+            remaining_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled)
             missing = _issues(days, [*unverified, *review_issues, *action_failures, *(
                 {"date": day.isoformat(), "security": security,
                  "reason": price_failures.get((day, security), "fuyao-close-missing")}
@@ -238,24 +271,60 @@ class TradingPnlCalculation:
             repo.finish_calculation(batch_id, result)
             return result
 
-    def _fetch_actions(self, dates_by_security, cached):
+    def _missing_prices(self, repo, start: date, end: date, *, scheduled: bool):
+        missing = self.queries.missing_prices(repo, start, end, include_unverified=False)
+        if scheduled:
+            # The target session is verified even when its closing holdings are blocked.
+            missing.update(self.queries.missing_prices(repo, end, end))
+        return missing
+
+    def _fetch_actions(self, dates_by_security, cached, *, scheduled: bool):
         actions = []
         missing = []
+        verified = []
         deadline = monotonic() + HISTORY_PHASE_SECONDS
         for security, dates in dates_by_security.items():
             if security in cached:
-                missing.extend({"date": day.isoformat(), "security": security,
-                                "reason": cached[security][day] or "fuyao-action-coverage-unknown"} for day in dates)
-                continue
-            window = None
-            reason = "fuyao-actions-batch-limit"
-            if monotonic() < deadline:
-                try:
-                    window = self.source.corporate_actions(security, dates[0], dates[-1])
-                except PnlMarketEvidenceError as exc:
-                    reason = exc.reason
-            if window is not None:
-                actions.append(window)
-            missing.extend({"date": day.isoformat(), "security": security,
-                            "reason": window.missing_reason(day) if window else reason} for day in dates)
-        return actions, missing
+                reasons = {day: cached[security][day] or "fuyao-action-coverage-unknown" for day in dates}
+            else:
+                window = None
+                reason = "fuyao-actions-batch-limit"
+                if monotonic() < deadline:
+                    try:
+                        window = self.source.corporate_actions(security, dates[0], dates[-1])
+                    except PnlMarketEvidenceError as exc:
+                        reason = exc.reason
+                if window is not None:
+                    actions.append(window)
+                reasons = {day: window.missing_reason(day) if window else reason for day in dates}
+            if scheduled and self.action_fallback is not None:
+                unknown = [day for day in dates if reasons[day] == "fuyao-action-coverage-unknown"]
+                if unknown:
+                    confirmations, outcomes = self._verify_action_coverage(security, unknown, deadline)
+                    verified.extend(confirmations)
+                    reasons.update(outcomes)
+            missing.extend({"date": day.isoformat(), "security": security, "reason": reason}
+                           for day, reason in reasons.items() if reason is not None)
+        return actions, verified, missing
+
+    def _verify_action_coverage(self, security, dates, deadline):
+        if monotonic() >= deadline:
+            return [], dict.fromkeys(dates, "fuyao-actions-batch-limit")
+        try:
+            window = self.action_fallback.corporate_actions(security, dates[0], dates[-1])
+        except PnlMarketEvidenceError as exc:
+            return [], dict.fromkeys(dates, exc.reason)
+        if ((window.security, window.start, window.end) != (security, dates[0], dates[-1])
+                or not 1 <= len(window.source.strip()) <= 120):
+            return [], dict.fromkeys(dates, "fallback-invalid-actions")
+        evidence = []
+        outcomes = {}
+        for day in dates:
+            reason = window.missing_reason(day)
+            if reason == "fuyao-action-coverage-unknown" and day in window.verified_no_event:
+                evidence.append(ValuationEvidence(date=day, actual_date=day, security=security,
+                                                  actions_confirmed=True, source=window.source))
+                outcomes[day] = None
+            else:
+                outcomes[day] = reason.replace("fuyao-", "fallback-", 1)
+        return evidence, outcomes
