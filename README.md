@@ -38,6 +38,8 @@ npm run dev --prefix apps/market-environment-dashboard
 
 打开 `http://localhost:5173` 查看上证、深证、创业板、沪深 300 和中证 500 的趋势、区间位置与成交额分析。市场广度指标暂未接入。
 
+盈亏日历支持通过 AI Agent 核对并录入模拟交易截图。可复制的提示词及接口步骤见[使用 AI Agent 录入交易记录](docs/runbooks.md#使用-ai-agent-录入交易记录)。
+
 ## TrueNAS k3s 部署
 
 生产写操作只使用仓库的 fail-closed 入口。先从示例创建私有环境文件，至少核对目标、镜像、完整 baseline values、release 和 namespace；不要把凭据提交到仓库：

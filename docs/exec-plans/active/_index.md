@@ -9,6 +9,7 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`document-agent-trade-entry`](document-agent-trade-entry.md) | Codex | 文档编写和离线验证完成 | 2026-11-30 |
 | [`restore-trading-pnl-continuity`](restore-trading-pnl-continuity.md) | Codex | 已发布并恢复历史盈亏，168 天估算已验收 | 2026-11-30 |
 | [`deploy-release-optimization-20261129`](deploy-release-optimization-20261129.md) | Codex | 已发布至 revision 171，现场验收通过 | 2026-11-29 |
 | [`optimize-truenas-k3s-deployment`](optimize-truenas-k3s-deployment.md) | Codex | 生产首验通过，OpenSpec 已归档（9/9） | 2026-11-29 |

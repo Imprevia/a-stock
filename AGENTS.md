@@ -18,6 +18,7 @@
 | 新功能 / 产品范围 | `docs/product-specs/`（或 PRD） | 先写规格再实现 |
 | 架构 / 边界 / 数据流 | `docs/architecture.md` | 先更新架构再动代码 |
 | 部署 / 环境 / 验证 | `docs/runbooks.md` | 同步 runbook |
+| 模拟交易记录录入 | [使用 AI Agent 录入交易记录](docs/runbooks.md#使用-ai-agent-录入交易记录) | 核对原始资料、按授权范围入账并读回 |
 | 找代码在哪 / 安全边界 | `docs/repository-guide.md` | 按映射表更新文档 |
 | 接手未完成任务 | `docs/status.md` → active plan 的 `Next Step` | 从记录的下一步继续 |
 

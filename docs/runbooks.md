@@ -1819,3 +1819,67 @@ assessment.state=insufficient 时页面显示：分数不足 / 暂无完整证�
 入账后计算由结果页的「计算盈亏」显式触发。若结果部分完成，按日期和证券核对缺项再重试。Fuyao 公司行动响应缺覆盖或实际权益证据时，通过「导入本地盘后证据」提交有来源的逐日无事件确认或实际权益调整，重算受影响的日期。隔离验收使用合成截图、固定日历、不复权日线及公司行动响应和独立 PostgreSQL，覆盖断线恢复、历史补录和卖清之后的持仓。使用普通月历与日期明细验证只读路径。
 
 没有计算批次的历史台账在导入证据或确认流水后，也会从可用的持仓记录重放。若旧记录的持仓已断开且无法定位首个缺项，则从期初重放。后续日期的明细会指向仍需补证的最早持仓缺项。
+
+### 使用 AI Agent 录入交易记录
+
+把模拟交易 App 展开月份后的原始 PNG 或 JPEG 截图交给 Agent，并给出目标看板地址及本次允许录入的范围。具备浏览器操作能力的 Agent 可打开 `/trading-pnl/import`，在「导入交易截图」中上传、核对和提交。具备 HTTP 能力的 Agent 可用下文接口完成同一流程。两个入口均使用目标实例的个人台账。
+
+可直接把这段提示词和原始截图发给 Agent。
+
+```text
+请按仓库 docs/runbooks.md 的「使用 AI Agent 录入交易记录」，把附件里的 A 股模拟成交录入盈亏日历。
+目标看板地址为 <地址>，本次录入范围为 <日期或指定交易>。
+先对照原图和已有记录，列出日期、证券代码、方向、成交股数、价格、成交额及待核项。
+我会确认要入账的行。请跳过已入账行，把疑似重复、识别缺项和金额冲突单独列出。
+入账后逐日读回，告诉我新增几笔、交易记录 ID、跳过原因及仍待核实的项目。
+```
+
+只有文字、表格或口述时，先整理成交清单并通过日期明细查重，按行列出待补的原始成交截图。清单可用 `上海交易日期｜完整证券代码｜买/卖｜委托状态｜实际成交股数｜成交价（元/股）｜未扣费成交额（元）｜原始来源`，有依据时补充成交时间、委托或成交编号、结算金额和费用。现有新增接口以原始截图中的可识别交易行为入口。无截图的历史补录曾通过单独获准的一次性维护完成，过程包含只读预检、来源审计和持仓重算。文字或表格本身无法通过常规入口入账，已有记录的更正入口只用于修正已入账条目。[历史补录记录](exec-plans/active/restore-trading-pnl-continuity.md)
+
+#### HTTP 操作顺序
+
+以下路径均以目标看板同源的 `/api/trading-pnl` 开头。通过本地或可信私有网络访问，将截图和临时请求文件保存在仓库之外。
+
+1. **上传并读回草稿。** 向 `POST /drafts` 提交 `multipart/form-data`，每张图使用同名 `images` 字段。每批最多 6 张，每张最多 5 MiB 和 120 行。返回草稿 `id`、台账 `revision` 和 `images[].rows[]`。每行由 `digest` 和从 0 开始的 `row_number` 定位。可用 `GET /drafts/{id}` 重读草稿，或用 `GET /drafts/{id}/images/{digest}` 查看原图预览。若交易未出现在草稿中，重新截取包含月份标题及该交易的区域再上传。
+2. **核对并预览。** 对照原图和 `GET /days/{YYYY-MM-DD}` 的 `trades` 核对交易事实。接口提供 `next_after` 时，用 `?after=返回值` 继续读取。核对上海交易日期、带 `.SH`、`.SZ` 或 `.BJ` 的完整证券代码、买卖方向及委托状态。`filled_quantity` 填实际成交股数，`ordered_quantity` 填已知的委托股数。部分成交或撤单但已有成交时，补上原始委托编号或成交编号。`amount` 是人民币未扣费成交额。原图确认是结算金额时，保留 `settlement_amount` 及对应 `settlement_source`，手工核对补填使用 `user-confirmed`。无法确认的字段留待核对。修订草稿行时，向 `POST /drafts/{id}/preview` 提交 `rows` 数组，每行带 `digest`、`row_number` 和核对后的完整 `fields`。手工改名可带 `name_edited: true`。预览返回当次核对结果，确认时仍须提交这些字段。
+3. **选择并确认。** 核对 `issues`、`blocked`、`matches` 和 `name_review`。通过校验且无重复匹配的行可选 `add`。已入账或编号冲突的行跳过，疑似重复只有在证据表明是独立交易且获得用户确认时才选 `keep-distinct`。可用 `skip` 显式跳过。仅处理获准录入的行。向 `POST /drafts/{id}/confirm` 提交最近预览的 `revision`、本次确认的 `key` 与 `rows`，每行带 `digest`、`row_number`、完整 `fields` 和 `decision`。`key` 使用 16 至 100 位字母、数字、下划线或连字符，例如随机 UUID。连接中断、提交结果未知时，使用同一草稿 ID、同一 `key` 和原请求体重试。遇到 `409` 时重新预览并核对变化，变化后的确认使用新键。草稿过期后先查日期明细，再按需要重新上传原图。
+4. **读回并汇报。** 从确认响应取得 `saved`、`skipped` 与 `batch_id`。按 `saved` 中的日期调用 `GET /days/{YYYY-MM-DD}`，核对新增交易 ID、方向、股数、价格和金额。汇报新增、跳过及待核项，并把可核对的日期链接给用户，页面路径为 `/trading-pnl/day/{YYYY-MM-DD}`。若本次也要求计算盈亏，有新增记录时可用 `POST /calculations/{batch_id}` 启动，用同路径 `GET` 读取状态和缺项。「流水已录全」或「无成交」由用户依据完整流水单独确认。
+
+将 `BASE_URL` 改成目标看板地址，把 `trades.png` 改成原图文件路径。上传命令返回草稿 JSON。
+
+```bash
+BASE_URL='http://localhost:5173'
+curl --fail-with-body --silent --show-error \
+  --form 'images=@trades.png' "$BASE_URL/api/trading-pnl/drafts"
+```
+
+下面是确认请求体的合成示例。执行时替换为实际草稿的 `revision`、真实行标识和核对后的完整字段，为本次确认生成新 `key`。将请求体保存为 `confirm.json`，把 `DRAFT_ID` 设为上传结果的 `id`，再向确认接口发送请求。预览请求使用同一行结构，省略 `decision` 以及外层的 `key` 和 `revision`。
+
+```json
+{
+  "revision": 1,
+  "key": "example-confirm-key-0001",
+  "rows": [
+    {
+      "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "row_number": 0,
+      "fields": {
+        "date": "2026-01-21",
+        "security": "603019.SH",
+        "side": "buy",
+        "status": "filled",
+        "filled_quantity": 100,
+        "price": "98.15",
+        "amount": "9815.00"
+      },
+      "decision": "add"
+    }
+  ]
+}
+```
+
+```bash
+curl --fail-with-body --silent --show-error \
+  --header 'Content-Type: application/json' --data-binary @confirm.json \
+  "$BASE_URL/api/trading-pnl/drafts/$DRAFT_ID/confirm"
+```
