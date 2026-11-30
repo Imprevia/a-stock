@@ -6,7 +6,7 @@
 
 ## Status
 
-OpenSpec 9/9。生产运行应用 `5ca6b59`，Helm revision 178。11 月 30 日生产盘后盈亏已回读正式金额，盘后批次盈亏子任务为 `complete`。
+OpenSpec 9/9，主规格已同步，变更已归档。生产运行应用 `5ca6b59`，Helm revision 178。11 月 30 日生产盘后盈亏已回读正式金额，盘后批次盈亏子任务为 `complete`。
 
 ## Acceptance
 
@@ -37,4 +37,4 @@ OpenSpec 提案已通过严格校验。只读排查确认盘后入口已触发�
 
 继续使用现有盘后任务。自动覆盖来源具备可验证证据后按独立验收范围启用。
 
-[OpenSpec 任务](../../../openspec/changes/fix-scheduled-trading-pnl-evidence/tasks.md)
+[OpenSpec 归档任务](../../../openspec/changes/archive/2026-11-30-fix-scheduled-trading-pnl-evidence/tasks.md)
