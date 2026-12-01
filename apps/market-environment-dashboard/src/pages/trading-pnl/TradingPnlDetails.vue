@@ -60,7 +60,10 @@ watch(month, () => void load(), { immediate: true })
       <p v-if="!day.securities.length" class="pnl-muted">暂无可识别的证券 · {{ statusText[day.status] }}</p>
       <ul v-else class="pnl-review-list">
         <li v-for="row in day.securities" :key="row.security" class="pnl-review-row">
-          <div><strong>{{ row.name || row.security }}</strong><p v-if="row.name" class="pnl-muted">{{ row.security }}</p></div>
+          <div class="pnl-review-security">
+            <strong>{{ row.security }}</strong>
+            <p v-if="row.name" class="pnl-muted">{{ row.name }}</p>
+          </div>
           <div>
             <p class="pnl-muted">收盘涨跌幅</p>
             <strong :class="direction(row.change_pct)">{{ percent(row.change_pct) }}</strong>

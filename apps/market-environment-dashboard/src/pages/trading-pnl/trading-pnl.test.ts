@@ -130,7 +130,7 @@ describe('盈亏日历', () => {
       return response({ days: [
         { date: '2026-01-23', status: 'insufficient', issues: ['calendar-missing'], securities: [] },
         { date: '2026-01-22', status: 'estimated', issues: ['coverage-unconfirmed'], securities: [
-          { ...row, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 } },
+          { ...row, name: null, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 } },
         ] },
         { date, status: 'ok', issues: [], securities: [{ ...row, note }] },
       ] })
@@ -145,6 +145,9 @@ describe('盈亏日历', () => {
     expect(wrapper.text()).toContain('0.00%')
     expect(wrapper.text()).toContain('¥0.00')
     const section = () => wrapper.get(`[aria-labelledby="pnl-review-${date}"]`)
+    expect(section().findAll('.pnl-review-security > *').map(item => item.text())).toEqual(['603019.SH', '测试股票'])
+    expect(wrapper.findAll('[aria-labelledby="pnl-review-2026-01-22"] .pnl-review-security > *')
+      .map(item => item.text())).toEqual(['603019.SH'])
     await section().get('button').trigger('click')
     const input = () => section().get('textarea')
     const text = '<em>复盘原文</em>'

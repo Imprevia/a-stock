@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, timedelta
 from decimal import Decimal
 from functools import cache
@@ -12,7 +12,8 @@ from typing import Mapping
 from ...domain.analysis.trading_pnl import ZERO, money, security_pnl, value_positions
 from ...trading_sessions import TradingDayResolver, validate_actual_session_date
 from ..ports.trading_pnl import (
-    ACTION_RETRY_REASONS, ACTION_REVIEW_REASONS, RETRYABLE_PNL_REASONS, TradingPnlRepository, TradingPnlStore,
+    ACTION_RETRY_REASONS, ACTION_REVIEW_REASONS, RETRYABLE_PNL_REASONS,
+    Row, TradingPnlRepository, TradingPnlStore,
 )
 
 
@@ -53,6 +54,16 @@ def review_securities(projection: dict, fills: set[str]) -> set[str]:
 
 def review_note(row: Mapping | None) -> dict:
     return {"text": row["text"], "revision": row["revision"]} if row is not None else {"text": "", "revision": 0}
+
+
+def _review_name_labels(rows: Iterable[Row]) -> dict[tuple[date, str], set[str]]:
+    names: dict[tuple[date, str], set[str]] = {}
+    for row in rows:
+        security = row["security"]
+        name = row["name"].strip()
+        if name and name.upper() not in (security, security.partition(".")[0]):
+            names.setdefault((row["as_of"], security), set()).add(name)
+    return names
 
 
 class TradingPnlQueries:
@@ -108,9 +119,11 @@ class TradingPnlQueries:
             original = self._prices(repo, {}, start, cutoff, keys=quote_keys, original_only=True)
             actions = repo.valuations(start, cutoff) if candidates else {}
             notes = repo.review_notes(start, cutoff) if candidates else {}
-            names: dict[tuple[date, str], set[str]] = {}
-            for row in repo.screenshot_security_names({(day, code) for day, codes in candidates.items() for code in codes}):
-                names.setdefault((row["as_of"], row["security"]), set()).add(row["name"])
+            name_keys = {(day, security) for day, securities in candidates.items() for security in securities}
+            names = _review_name_labels(repo.screenshot_security_names(name_keys))
+            missing_name_keys = name_keys - names.keys()
+            if missing_name_keys:
+                names.update(_review_name_labels(repo.trade_security_names(missing_name_keys)))
             result = []
             for day, securities in reversed(candidates.items()):
                 daily = self._value(day, state, calendar, rows.get(day), prices, estimate_range, action_issue)

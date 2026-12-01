@@ -361,6 +361,13 @@ class PostgresTradingPnl:
                          ORDER BY trade_date DESC, id DESC LIMIT :limit""",
                          start=start, end=end, before_day=before_day, before_id=before_id, limit=limit)
 
+    def trade_security_names(self, keys: set[tuple[date, str]]):
+        return self._all("""SELECT DISTINCT wanted.as_of, wanted.security, t.data->>'name' AS name
+            FROM jsonb_to_recordset(CAST(:keys AS jsonb)) AS wanted(as_of date, security text)
+            JOIN trading_pnl_trades t ON t.trade_date=wanted.as_of AND t.security=wanted.security
+            WHERE jsonb_typeof(t.data->'name')='string'""",
+            keys=_json([{"as_of": day.isoformat(), "security": security} for day, security in sorted(keys)]))
+
     def filled_securities(self, start: date, end: date) -> dict[date, set[str]]:
         rows = self._all("""SELECT DISTINCT trade_date, security FROM trading_pnl_trades
                          WHERE trade_date BETWEEN :start AND :end

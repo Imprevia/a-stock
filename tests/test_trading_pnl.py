@@ -475,15 +475,16 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
     )
     first, second, sold, bought, superseded = "000001.SZ", "000002.SZ", "000003.SZ", CODE, "000004.SZ"
     records = [
-        trade(date=monday, security=sold, side="sell", filled_quantity=1, price="10", amount="10"),
-        trade(date=monday, price="10.60", filled_quantity=40, amount="424", commission="2", trade_id="first"),
-        trade(date=monday, price="10.60", filled_quantity=60, amount="636", commission="3", trade_id="second"),
+        trade(date=monday, security=sold, name="流水卖出股", side="sell", filled_quantity=1, price="10", amount="10"),
+        trade(date=monday, name="流水买入股", price="10.60", filled_quantity=40, amount="424", commission="2", trade_id="first"),
+        trade(date=monday, name="流水买入股", price="10.60", filled_quantity=60, amount="636", commission="3", trade_id="second"),
         trade(date=wednesday, security=superseded, price="10.60", amount="1060"),
         trade(date=friday, price="10.60", amount="1060"),
     ]
 
     def recognize(blob):
-        rows = [{"fields": row.model_dump(mode="json")} for row in records[:4]]
+        recognized = records[:4] if blob == b"review-multiple-securities" else [trade(date=tuesday, name="仅草稿简称")]
+        rows = [{"fields": row.model_dump(mode="json")} for row in recognized]
         return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, [])
 
     def close(day, code, price, **kwargs):
@@ -505,10 +506,29 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
     draft = upload(client, b"review-multiple-securities")
     committed = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
     post(client, "/coverage", {"start": monday, "end": monday, "kind": "complete", "revision": committed["revision"]})
+    upload(client, b"review-unconfirmed")
+    seed_security_names(ledger_db, [
+        name_evidence(date.fromisoformat(monday), sold, "成分卖出股"),
+        name_evidence(date.fromisoformat(monday), first, "成分简称甲"),
+        name_evidence(date.fromisoformat(monday), first, "成分简称乙"),
+    ])
     with trading_pnl_store(ledger_db)(write=True) as repo:
         repo.set_calculation_horizon(committed["batch_id"], date.fromisoformat(thursday))
         digest = draft["images"][0]["digest"]
-        repo.put_trade(records[-1], digest, 100, None, repo.state()["revision"])
+        revision = repo.state()["revision"]
+        repo.put_trade(records[-1], digest, 100, None, revision)
+        for number, (day, security, name) in enumerate([
+            (monday, first, "有流水但成分冲突"),
+            (monday, second, "流水简称甲"),
+            (monday, second, "流水简称乙"),
+            (monday, bought, "  流水买入股  "),
+            (monday, bought, bought.lower()),
+            (monday, bought, bought[:6]),
+            (tuesday, bought, " \t "),
+            (tuesday, "603019.SZ", "其他交易所简称"),
+        ], start=101):
+            canceled = trade(date=day, security=security, status="canceled", filled_quantity=0, price=None, amount=None)
+            repo.put_trade(canceled.model_copy(update={"name": name}), digest, number, None, revision)
     post(client, "/evidence", {"valuations": [close(tuesday, bought, "10.50")]})
 
     statements = []
@@ -526,6 +546,9 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
     assert list(days) == [thursday, wednesday, tuesday, monday]
     rows = {row["security"]: row for row in days[monday]["securities"]}
     assert list(rows) == sorted((first, second, sold, bought))
+    assert {code: row["name"] for code, row in rows.items()} == {
+        first: None, second: None, sold: "成分卖出股", bought: "流水买入股",
+    }
     assert [rows[code]["pnl"] for code in (first, second, sold, bought)] == ["0.01", "0.00", "-5.00", "-15.00"]
     assert rows[bought]["change_pct"] == "5.00" and rows[sold]["change_pct"] == "-10.00"
 
@@ -534,6 +557,8 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
     assert rows[first]["change_pct"] is None and rows[first]["pnl"] == "0.00"
     assert rows[second]["has_action"] and rows[second]["pnl"] == "1.00"
     assert rows[bought]["change_pct"] == "0.00" and rows[bought]["pnl"] == "0.00"
+    assert rows[bought]["name"] is None
+    assert "603019.SZ" not in rows
     assert all(row["pnl"] is None for row in days[wednesday]["securities"])
     assert superseded in {row["security"] for row in days[wednesday]["securities"]}
     assert days[thursday]["issues"] and days[thursday]["securities"] == []
