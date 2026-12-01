@@ -328,6 +328,8 @@ def ledger_db(request):
                 if getattr(request, "param", None) != "before-review-notes":
                     revisions.append("0013_pnl_review_notes")
             revisions.append("0014_pnl_action_observations")
+            if getattr(request, "param", None) != "before-review-closes":
+                revisions.append("0015_pnl_review_closes")
             for revision in revisions:
                 upgrade_ledger_revision(connection, revision)
                 if revision == "0009_trading_pnl" and getattr(request, "param", False) is True:
@@ -559,6 +561,8 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
     rows = {row["security"]: row for row in days[tuesday]["securities"]}
     assert days[tuesday]["status"] == "estimated"
     assert rows[first]["change_pct"] is None and rows[first]["pnl"] == "0.00"
+    assert rows[first]["change_issues"] == [{"side": "current", "date": tuesday,
+                                             "reason": "suspended-no-close", "retry_on": None}]
     assert rows[second]["has_action"] and rows[second]["pnl"] == "1.00"
     assert rows[bought]["change_pct"] == "0.00" and rows[bought]["pnl"] == "0.00"
     assert rows[bought]["name"] is None
@@ -844,6 +848,195 @@ class FixtureMarketEvidence:
         ) for day, price in self.prices.items() if start <= day <= end))
 
 
+@pytest.mark.parametrize("entry", ["scheduled", "import", "history"])
+def test_pnl_review_close_coverage_for_fills_and_holdings(ledger_db, entry):
+    previous, target = date(2026, 2, 27), date(2026, 3, 2)
+    prior_day, trade_day = previous.isoformat(), target.isoformat()
+    sold, held, intraday, canceled = ("000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ")
+    records = [
+        trade(date=target),
+        trade(date=target, security=sold, side="sell"),
+        trade(date=target, security=intraday),
+        trade(date=target, security=intraday, side="sell"),
+        trade(date=target, security=canceled, status="canceled", filled_quantity=0, price=None, amount=None),
+    ]
+
+    def recognize(blob):
+        return Screenshot(image_digest(blob), b"preview", "image/jpeg",
+                          [{"fields": record.model_dump(mode="json")} for record in records], [])
+
+    def close(day, code, price, **kwargs):
+        return {**valuation(day, price, **kwargs), "security": code}
+
+    market = FixtureMarketEvidence([prior_day, trade_day])
+    market.prices = {previous: "100", target: "103"}
+    client = ledger_client(ledger_db, recognize, market, settled=target)
+    post(client, "/opening", {"date": prior_day, "positions": {sold: 100, held: 100}})
+    post(client, "/evidence", {
+        "sessions": [session(prior_day), session(trade_day, prior_day)],
+        "valuations": [
+            close(prior_day, sold, "100"), close(prior_day, held, "100"), close(trade_day, held, "100"),
+            close(trade_day, sold, None), close(trade_day, CODE, "103"),
+        ],
+    })
+    draft = upload(client, b"review-close-trades")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    confirmed = post(client, "/coverage", {"start": trade_day, "end": trade_day, "kind": "complete", "revision": saved["revision"]})
+
+    def rows():
+        day, = get(client, "/details?month=2026-03")["days"]
+        return {row["security"]: row for row in day["securities"]}
+
+    initial = rows()
+    assert {code: row["change_pct"] for code, row in initial.items()} == {
+        CODE: None, sold: None, held: "0.00", intraday: None,
+    }
+    assert all(row["pnl"] is not None for row in initial.values())
+    assert initial[CODE]["change_issues"] == [{"side": "previous", "date": prior_day, "reason": "close-missing", "retry_on": None}]
+    assert initial[sold]["change_issues"] == [{"side": "current", "date": trade_day, "reason": "close-missing", "retry_on": None}]
+    if entry == "scheduled":
+        result = client.app.state.container.commands.trading_pnl_calculation.run_scheduled(target)
+    elif entry == "history":
+        payload = {"start": trade_day, "end": trade_day, "scope": "review-closes", "revision": confirmed["revision"]}
+        post(client, "/evidence/fuyao", {**payload, "revision": 0}, 409)
+        post(client, "/evidence/fuyao", {**payload, "end": "2026-03-03"}, 422)
+        statements = []
+
+        def capture(connection, cursor, statement, *args):
+            statements.append(statement.split()[0])
+
+        event.listen(ledger_db, "before_cursor_execute", capture)
+        try:
+            preview = post(client, "/evidence/fuyao", {**payload, "preview": True})
+        finally:
+            event.remove(ledger_db, "before_cursor_execute", capture)
+        assert set(statements) <= {"SELECT", "SET", "SHOW"}
+        assert not market.calls
+        assert preview["status"] == "preview" and preview["calendar_gaps"] == []
+        assert {(item["date"], item["security"]) for item in preview["missing_closes"]} == {
+            (prior_day, CODE), (trade_day, sold), (prior_day, intraday), (trade_day, intraday),
+        }
+        assert all(item["review_dates"] == [trade_day] for item in preview["missing_closes"])
+        before = get(client, f"/days/{trade_day}")
+        result = post(client, "/evidence/fuyao", payload)
+        assert (result["added"], result["retryable"], result["unavailable"]) == (4, 0, 0)
+        assert post(client, "/evidence/fuyao", payload)["added"] == 0
+        assert get(client, f"/days/{trade_day}") == before
+    else:
+        result = post(client, f"/calculations/{saved['batch_id']}", {})
+    assert result["status"] == "complete"
+    refreshed = rows()
+    assert {code: row["change_pct"] for code, row in refreshed.items()} == {
+        CODE: "3.00", sold: "3.00", held: "0.00", intraday: "3.00",
+    }
+    assert {code: row["pnl"] for code, row in refreshed.items()} == {code: row["pnl"] for code, row in initial.items()}
+    assert set(market.calls) == {(CODE, prior_day, prior_day), (sold, trade_day, trade_day), (intraday, prior_day, trade_day)}
+    with trading_pnl_store(ledger_db)() as repo:
+        assert (target, sold) not in TradingPnlQueries._prices(repo, {}, target, target, keys={(target, sold)})
+        assert repo.review_prices({(target, sold)})[target, sold]["close"] == Decimal("103")
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_pnl_review_retries_without_reopening_calculated_pnl(ledger_db, corrected):
+    next_day = date(2026, 1, 22)
+    opening, first, later = PREVIOUS.isoformat(), DAY.isoformat(), next_day.isoformat()
+    replacement = "600000.SH"
+    market = FixtureMarketEvidence([opening, first, later])
+    market.prices[PREVIOUS] = "100"
+    client = ledger_client(ledger_db, source=market, settled=next_day)
+    calculation = client.app.state.container.commands.trading_pnl_calculation
+    post(client, "/opening", {"date": opening, "positions": {}})
+    post(client, "/evidence", {"sessions": [session(opening), session(first, opening), session(later, first)],
+        "valuations": [
+            valuation(first, "101"), valuation(later, "102"),
+            {**valuation(first, "101"), "security": replacement}, {**valuation(later, "102"), "security": replacement},
+        ]})
+    draft = upload(client, b"review-retry")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    post(client, "/coverage", {"start": first, "end": first, "kind": "complete", "revision": saved["revision"]})
+
+    def limited():
+        raise PnlMarketEvidenceError("fuyao-history-rate-limited")
+
+    market.before_history = limited
+    first_run = calculation.run_scheduled(DAY)
+    assert first_run["status"] == "complete" and not first_run["missing"]
+    initial = get(client, "/details?month=2026-01")["days"][-1]["securities"][0]
+    assert initial["change_issues"] == [{
+        "side": "previous", "date": opening, "reason": "fuyao-history-rate-limited", "retry_on": later,
+    }]
+    assert initial["pnl"] is not None
+    assert calculation.run_scheduled(DAY) == first_run
+    assert market.calls == [(CODE, opening, opening)]
+
+    if corrected:
+        identifier = saved["saved"][0]["id"]
+        post(client, f"/trades/{identifier}/correction", {
+            "revision": saved["revision"], "trade": trade(security=replacement).model_dump(mode="json"),
+        })
+    market.before_history = lambda: None
+    calculation.run_scheduled(next_day)
+    refreshed, = get(client, "/details?month=2026-01")["days"][-1]["securities"]
+    assert refreshed["security"] == (replacement if corrected else CODE)
+    assert refreshed["change_pct"] == "1.00" and refreshed["change_issues"] == []
+    assert refreshed["pnl"] == initial["pnl"]
+    assert market.calls == [(CODE, opening, opening), (refreshed["security"], opening, opening)]
+
+
+@pytest.mark.parametrize("ledger_db", ["before-review-closes"], indirect=True)
+def test_pnl_review_close_migration_keeps_valuations(ledger_db):
+    opening, target = PREVIOUS.isoformat(), DAY.isoformat()
+    client = ledger_client(ledger_db, settled=DAY)
+    post(client, "/opening", {"date": opening, "positions": {CODE: 100}})
+    evidence = post(client, "/evidence", {"sessions": [session(opening), session(target, opening)], "valuations": [
+        valuation(opening, "100"), valuation(target, "102"),
+    ]})
+    post(client, "/coverage", {"start": target, "end": target, "kind": "no-trades", "revision": evidence["revision"]})
+    before = get(client, f"/days/{target}")
+    with ledger_db.begin() as connection:
+        upgrade_ledger_revision(connection, "0015_pnl_review_closes")
+    assert get(client, f"/days/{target}") == before
+    row, = get(client, "/details?month=2026-01")["days"][0]["securities"]
+    assert (row["change_pct"], row["pnl"], row["change_issues"]) == ("2.00", "200.00", [])
+
+
+def test_pnl_review_close_backfill_rejects_in_flight_ledger_change(ledger_db):
+    opening, target = PREVIOUS.isoformat(), DAY.isoformat()
+    market = FixtureMarketEvidence([opening, target])
+    market.prices[PREVIOUS] = "100"
+    client = ledger_client(ledger_db, source=market, settled=DAY)
+    post(client, "/opening", {"date": opening, "positions": {}})
+    post(client, "/evidence", {"sessions": [session(opening)],
+                               "valuations": [valuation(target, "102")]})
+    draft = upload(client, b"review-close-in-flight")
+    saved = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    identifier = saved["saved"][0]["id"]
+    replacement = "600000.SH"
+    revised = {}
+    payload = {"start": target, "end": target, "scope": "review-closes", "revision": saved["revision"]}
+    preview = post(client, "/evidence/fuyao", {**payload, "preview": True})
+    assert preview["calendar_gaps"] == [{"date": target, "securities": [CODE]}]
+    assert preview["missing_closes"] == [] and not market.calls
+    unresolved, = get(client, "/details?month=2026-01")["days"][0]["securities"]
+    assert unresolved["change_issues"] == [{"side": "calendar", "date": target, "reason": "calendar-unverified"}]
+    calendar = post(client, "/evidence", {"sessions": [session(target, opening)]})
+    payload["revision"] = calendar["revision"]
+
+    def during_history():
+        market.before_history = lambda: None
+        revised.update(post(client, f"/trades/{identifier}/correction", {
+            "revision": saved["revision"], "trade": trade(security=replacement).model_dump(mode="json"),
+        }))
+
+    market.before_history = during_history
+    post(client, "/evidence/fuyao", payload, 409)
+    with trading_pnl_store(ledger_db)() as repo:
+        assert repo.review_prices({(PREVIOUS, CODE)}) == {}
+    preview = post(client, "/evidence/fuyao", {**payload, "revision": revised["revision"], "preview": True})
+    assert {row["security"] for row in preview["missing_closes"]} == {replacement}
+    assert post(client, "/evidence/fuyao", {**payload, "revision": revised["revision"]})["added"] == 1
+
+
 def test_scheduled_action_estimate_replays_three_holdings_without_confirming_actions(ledger_db):
     following = date(2026, 1, 22)
     opening, day, later = (item.isoformat() for item in (PREVIOUS, DAY, following))
@@ -1097,14 +1290,16 @@ def test_calculation_retries_earlier_price_gap_and_preserves_verified_prices(led
     assert first["status"] == "partial"
     assert {"date": held.isoformat(), "security": CODE, "reason": "fuyao-history-rate-limited"} in first["missing"]
     market.calls.clear()
-    market.prices = {held: "101"}
+    market.prices = {PREVIOUS: "99", held: "101"}
     market.before_history = lambda: None
     second = calc.run_scheduled(target)
     assert second["status"] == "complete"
-    assert market.calls == [(CODE, held.isoformat(), held.isoformat())]
+    assert market.calls == [(CODE, PREVIOUS.isoformat(), held.isoformat())]
     assert get(client, f"/days/{bought}")["closing"][0]["close"] == "100"
     assert get(client, f"/days/{sold}")["opening"][0]["close"] == "101"
     assert get(client, f"/days/{target}")["estimated_pnl"] == "0.00"
+    bought_review = next(day for day in get(client, "/details?month=2026-01")["days"] if day["date"] == bought.isoformat())
+    assert bought_review["securities"][0]["change_pct"] == "1.01"
 
 
 def test_batch_coverage_is_atomic_explicit_and_compatible_with_range_confirmation(ledger_db):
@@ -1287,8 +1482,10 @@ def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db
     market.calls.clear()
     assert dispatch("scheduled-ledger-test-second")["pnlCalculation"]["status"] == "complete"
     assert market_calls == [first["runId"], second["runId"]]
-    assert market.calls == [(bought_code, next_day.isoformat(), next_day.isoformat())]
+    assert market.calls == [(bought_code, DAY.isoformat(), next_day.isoformat())]
     assert get(client, f"/days/{next_day}")["estimated_pnl"] == "587.00"
+    assert next(row for row in get(client, "/details?month=2026-01")["days"][0]["securities"]
+                if row["security"] == bought_code)["change_pct"] == "0.99"
 
     corrected = same_settlement.model_copy(update={"security": corrected_code})
     post(client, trade_path, {
@@ -1306,7 +1503,7 @@ def test_scheduled_pnl_full_endpoint_preserves_market_run_and_recovers(ledger_db
     market.prices[next_day] = "104"
     market.calls.clear()
     assert dispatch("scheduled-ledger-test-later")["pnlCalculation"]["status"] == "complete"
-    assert market.calls == [(corrected_code, next_day.isoformat(), next_day.isoformat())]
+    assert market.calls == [(corrected_code, DAY.isoformat(), next_day.isoformat())]
     assert get(client, f"/days/{next_day}")["estimated_pnl"] == "787.00"
     assert get(client, f"/days/{DAY}")["estimated_pnl"] == "103.00"
     with calc.store() as repo:
@@ -1544,10 +1741,13 @@ def test_calculation_claims_one_batch_and_fences_concurrent_writes(ledger_db):
         finally:
             resume.set()
         assert calculation.result(timeout=10)["status"] == "retry"
-    assert sum(call[0] == CODE for call in market.calls) == 1
+    initial_calls = [("calendar",), (CODE, PREVIOUS.isoformat(), DAY.isoformat())]
+    assert market.calls == initial_calls
+    market.prices[PREVIOUS] = "99"
     assert post(client, batch, {})["status"] == "complete"
-    assert sum(call[0] == CODE for call in market.calls) == 1
+    assert market.calls == [*initial_calls, (CODE, PREVIOUS.isoformat(), PREVIOUS.isoformat())]
     assert get(client, f"/days/{DAY}")["estimated_pnl"] == "180.00"
+    assert get(client, "/details?month=2026-01")["days"][-1]["securities"][0]["change_pct"] == "1.01"
 
 
 @pytest.mark.parametrize("ledger_db", [True], indirect=True)

@@ -135,11 +135,19 @@ export interface ReviewNote {
   revision: number
 }
 
+export interface ReviewChangeIssue {
+  side: 'calendar' | 'previous' | 'current'
+  date: string
+  reason: string
+  retry_on?: string | null
+}
+
 export interface SecurityReview {
   security: string
   name: string | null
   pnl: string | null
   change_pct: string | null
+  change_issues?: ReviewChangeIssue[]
   has_action: boolean
   note: ReviewNote
 }

@@ -6,7 +6,7 @@
 
 ## Status
 
-OpenSpec 当前 5/14 项完成，待核估算已接入现有盘后盈亏分支。用户指定与 逐股收盘价修复 合并发布。生产尚未改变；候选来源对正式自动结算仍保持 `unverified`。
+OpenSpec 当前 5/14 项完成，待核估算已接入现有盘后盈亏分支。用户指定与 [逐股收盘价修复](fix-pnl-detail-close-coverage.md) 合并发布。生产尚未改变；候选来源对正式自动结算仍保持 `unverified`。
 
 ## Acceptance
 

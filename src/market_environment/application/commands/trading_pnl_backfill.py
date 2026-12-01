@@ -4,12 +4,14 @@ from bisect import bisect_left
 from collections import defaultdict
 from datetime import date, timedelta
 from time import monotonic
+from uuid import uuid4
 
 from ...domain.models.trading_pnl import EvidenceBatch, SessionEvidence
 from ...trading_sessions import validate_actual_session_date
 from ..ports.trading_pnl import PnlMarketEvidenceError, PnlMarketEvidenceSource, TradingPnlStore
 from ..queries.trading_pnl import LocalSessions, TradingPnlQueries, day_range
 from .trading_pnl import PnlCommandError, save_evidence
+from .trading_pnl_review_closes import ReviewCloseBatch
 
 
 MAX_VALUATIONS = 1000
@@ -138,7 +140,62 @@ class TradingPnlBackfill:
         return {"revision": revision, "status": status, "added": counts,
                 "remaining": remaining, "missing_closes": missing_closes}
 
-    def _fetch_prices(self, missing, *, deadline=None, limit=MAX_VALUATIONS, priority=None):
+    def run_review(self, start: date, end: date, expected: int, preview: bool) -> dict:
+        through = min(self.queries.today(), self.queries.settled_through())
+        if end < start or (end - start).days > 365 or end > through:
+            raise PnlCommandError("补齐范围应在已结算的 366 个自然日以内")
+        batch_id, token = "review-closes", uuid4().hex
+        with self.store(write=not preview) as repo:
+            state = repo.state(lock=not preview)
+            self._check_revision(state, expected, {})
+            if state["opening_date"] is None or start <= state["opening_date"]:
+                raise PnlCommandError("请先确认期初，补齐范围应在期初之后")
+            plan = ReviewCloseBatch.load(repo, self.queries, start, end)
+            if preview:
+                return {"revision": expected, "status": "preview", **plan.preview()}
+            missing = plan.eligible(through, explicit=True)
+            if not missing:
+                return self._review_result(expected, plan, 0)
+            run = repo.calculation(batch_id)
+            if (run and run["active"]) or repo.other_calculation_active(batch_id):
+                raise PnlCommandError("台账计算正在进行，请稍后补齐", 409)
+            if not run:
+                repo.record_calculation_batch(batch_id, start)
+            repo.claim_calculation(batch_id, token, {"status": "review-closes"})
+        try:
+            values, failures = self._fetch_prices(missing)
+            with self.store(write=True) as repo:
+                self._check_revision(repo.state(lock=True), expected, {})
+                run = repo.calculation(batch_id)
+                if run["token"] != token or not run["active"]:
+                    raise PnlCommandError("补齐状态已更新，请重试", 409)
+                plan = ReviewCloseBatch.load(repo, self.queries, start, end)
+                added = plan.save(repo, attempted=missing, values=values, failures=failures, through=through)
+                repo.audit(expected, {
+                    "kind": "review-closes", "start": start.isoformat(), "end": end.isoformat(), "added": added,
+                    "requested": len(missing),
+                })
+                result = self._review_result(expected, plan, added)
+                repo.finish_calculation(batch_id, {"status": "review-closes"})
+                return result
+        except BaseException:
+            with self.store(write=True) as repo:
+                repo.state(lock=True)
+                if repo.calculation(batch_id)["token"] == token:
+                    repo.finish_calculation(batch_id, {"status": "review-closes"})
+            raise
+
+    @staticmethod
+    def _review_result(revision, plan, added):
+        retryable = sum(record["retry_on"] is not None for record in plan.diagnostics.values())
+        return {
+            "revision": revision, "status": "partial" if plan.diagnostics or plan.calendar_gaps else "complete",
+            "added": added, "retryable": retryable, "unavailable": len(plan.diagnostics) - retryable,
+            **plan.preview(),
+        }
+
+    def _fetch_prices(self, missing, *, deadline=None, limit=MAX_VALUATIONS, priority=None,
+                      valuation_keys=None, historical_keys=()):
         dates_by_security = defaultdict(list)
         for day, security in sorted(missing):
             dates_by_security[security].append(day)
@@ -146,7 +203,15 @@ class TradingPnlBackfill:
         failures = {}
         if deadline is None:
             deadline = monotonic() + HISTORY_PHASE_SECONDS
-        for security, dates in sorted(dates_by_security.items(), key=lambda item: priority not in item[1]):
+        def group_priority(item):
+            security, dates = item
+            if valuation_keys is None:
+                return (priority not in dates,)
+            keys = {(day, security) for day in dates}
+            return ((priority, security) not in valuation_keys, not bool(keys.intersection(historical_keys)),
+                    not bool(keys.intersection(valuation_keys)), priority not in dates)
+
+        for security, dates in sorted(dates_by_security.items(), key=group_priority):
             if len(pending) == limit or monotonic() >= deadline:
                 failures.update(((day, security), "fuyao-batch-limit") for day in dates)
                 continue
@@ -155,7 +220,11 @@ class TradingPnlBackfill:
             except PnlMarketEvidenceError as exc:
                 failures.update(((day, security), exc.reason) for day in dates)
                 continue
-            eligible = [row for row in found.values if row.security == security and (row.date, security) in missing]
+            eligible = [row for row in found.values if row.security == security and (row.date, security) in missing
+                        and row.actual_date == row.date and row.close is not None and row.price_kind == "original-close"
+                        and row.date not in found.invalid_dates]
+            if valuation_keys is not None:
+                eligible.sort(key=lambda row: ((row.date, security) not in valuation_keys, row.date != priority, row.date))
             room = limit - len(pending)
             failures.update(((row.date, security), "fuyao-batch-limit") for row in eligible[room:])
             failures.update(((day, security), "fuyao-invalid-history") for day in found.invalid_dates)

@@ -4,6 +4,8 @@
 
 盈亏复盘页面、跨日流水查询、逐股金额和备注存储见[复盘页面执行计划](exec-plans/active/add-trading-pnl-review-pages.md)。
 
+逐股收盘价比较由个人台账查询、盘后计算、扶摇补齐命令和 PostgreSQL 比较证据协作，见[收盘价补齐执行计划](exec-plans/active/fix-pnl-detail-close-coverage.md)。
+
 截图结算金额由草稿命令和交易模型校验，成交费用在领域层汇总，月历与明细共用只读证据查询。对应验收见 [截图结算金额与盈亏执行计划](exec-plans/active/fix-trading-pnl-screenshot-settlement.md)。
 
 盈亏恢复涉及计算命令、持仓投影、本地查询、台账 API 和 Vue 入账结果及月历。对应验收见[连续性恢复执行计划](exec-plans/active/restore-trading-pnl-continuity.md)。

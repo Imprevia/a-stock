@@ -15,6 +15,7 @@ from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl import PnlCommandError, save_evidence
 from .trading_pnl_backfill import HISTORY_PHASE_SECONDS, MAX_VALUATIONS, TradingPnlBackfill, _missing_sessions, _new_sessions
 from .trading_pnl_projection import missing_actions, rebuild, replay_start
+from .trading_pnl_review_closes import HISTORICAL_REVIEW_DAYS, ReviewCloseBatch
 
 
 def _result(status: str, start: date, end: date | None, revision: int, missing=()) -> dict:
@@ -107,7 +108,9 @@ class TradingPnlCalculation:
                 if latest.get("status") == "complete":
                     projected = repo.days(cutoff, cutoff)
                     if (projected and projected[0]["revision"] <= latest["revision"]
-                            and latest.get("market_version") == self._market_version(repo, cutoff)):
+                            and latest.get("market_version") == self._market_version(repo, cutoff)
+                            and not repo.due_review_days(cutoff, 1)
+                            and not ReviewCloseBatch.load(repo, self.queries, cutoff, cutoff).eligible(cutoff)):
                         return latest
                 if latest.get("status") == "skipped" and latest.get("revision") == revision:
                     return latest
@@ -183,9 +186,14 @@ class TradingPnlCalculation:
             if retry_from := repo.retryable_evidence_start(evidence_start):
                 evidence_start = max(opening + timedelta(days=1), replay_start(repo, retry_from) or retry_from)
             local = self.backfill._local_calendar(repo, evidence_start, cutoff)
+            historical = (repo.due_review_days(cutoff, HISTORICAL_REVIEW_DAYS + 1) if scheduled else ())
+            needs_calendar = [
+                day for day in historical if opening < day < evidence_start
+                and _missing_sessions(self.backfill._local_calendar(repo, day, day), day, day, opening)
+            ]
         calendar_error = "fuyao-calendar-coverage"
         remote = ()
-        if _missing_sessions(local, evidence_start, cutoff, opening):
+        if needs_calendar or _missing_sessions(local, evidence_start, cutoff, opening):
             try:
                 remote = self.source.trading_days()
             except PnlMarketEvidenceError as exc:
@@ -193,7 +201,11 @@ class TradingPnlCalculation:
         with self.store(write=True) as repo:
             state = self._check(repo, batch_id, token, revision)
             if remote:
-                sessions = _new_sessions(local, remote, evidence_start, cutoff, opening)
+                sessions_by_day = {value.date: value for value in _new_sessions(local, remote, evidence_start, cutoff, opening)}
+                for day in needs_calendar:
+                    for value in _new_sessions(self.backfill._local_calendar(repo, day, day), remote, day, day, opening):
+                        sessions_by_day.setdefault(value.date, value)
+                sessions = sorted(sessions_by_day.values(), key=lambda value: value.date)
                 for offset in range(0, len(sessions), 366):
                     batch = EvidenceBatch(sessions=sessions[offset:offset + 366])
                     revision = save_evidence(repo, batch, revision, "fuyao-calendar")
@@ -232,14 +244,25 @@ class TradingPnlCalculation:
                 if repo.cached_action_window(security, dates[0], dates[-1])
             }
             missing_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled)
+            review_days = tuple(day for day in historical if opening < day < start)[:HISTORICAL_REVIEW_DAYS]
+            review = ReviewCloseBatch.load(repo, self.queries, start, end, review_days)
+            comparison_keys = review.eligible(cutoff)
+            older_keys = {key for key in comparison_keys if min(review.references[key]) < start}
         price_deadline = monotonic() + HISTORY_PHASE_SECONDS
-        pending, price_failures = self.backfill._fetch_prices(missing_prices, deadline=price_deadline,
-                                                            priority=end if scheduled else None)
-        if pending:
+        fetched, price_failures = self.backfill._fetch_prices(
+            missing_prices | comparison_keys, deadline=price_deadline, priority=end,
+            valuation_keys=missing_prices, historical_keys=older_keys,
+        )
+        pending = [value for value in fetched if (value.date, value.security) in missing_prices]
+        if pending or review.days:
             with self.store(write=True) as repo:
                 self._check(repo, batch_id, token, revision)
-                revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
-                repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
+                if pending:
+                    revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
+                    repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
+                ReviewCloseBatch.load(repo, self.queries, start, end, review_days).save(
+                    repo, attempted=comparison_keys, values=fetched, failures=price_failures, through=cutoff,
+                )
         actions, verified, action_failures = self._fetch_actions(action_dates, cached, scheduled=scheduled)
         observations = {}
         if scheduled and self.action_observer is not None:
@@ -289,17 +312,22 @@ class TradingPnlCalculation:
             if confirmations or changed_observations:
                 repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
             new_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled) - missing_prices
-        if new_prices:
-            extra, failures = self.backfill._fetch_prices(new_prices, deadline=price_deadline,
-                                                          limit=MAX_VALUATIONS - len(pending), priority=end)
-            price_failures.update(failures)
-        else:
-            extra = []
+            review = ReviewCloseBatch.load(repo, self.queries, start, end, review_days)
+            new_comparison = review.eligible(cutoff) - comparison_keys
+        extra, failures = self.backfill._fetch_prices(
+            (new_prices | new_comparison) - missing_prices - comparison_keys, deadline=price_deadline,
+            limit=MAX_VALUATIONS - len(fetched), priority=end, valuation_keys=new_prices,
+        )
+        price_failures.update(failures)
+        new_valuations = [value for value in (*fetched, *extra) if (value.date, value.security) in new_prices]
         with self.store(write=True) as repo:
             state = self._check(repo, batch_id, token, revision)
-            if extra:
-                revision = save_evidence(repo, EvidenceBatch(valuations=extra), revision, "fuyao-closes")
+            if new_valuations:
+                revision = save_evidence(repo, EvidenceBatch(valuations=new_valuations), revision, "fuyao-closes")
                 state = repo.state()
+            ReviewCloseBatch.load(repo, self.queries, start, end, review_days).save(
+                repo, attempted=new_comparison, values=[*fetched, *extra], failures=price_failures, through=cutoff,
+            )
             days = self.queries.range_summary(repo, state, start, end)
             remaining_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled)
             missing = _issues(days, [*unverified, *review_issues, *action_failures, *(

@@ -133,6 +133,7 @@
   border-radius: 8px;
 }
 .pnl-review-security { min-width: 0; overflow-wrap: anywhere; }
+.pnl-review-change-issue { overflow-wrap: anywhere; }
 .pnl-note { display: grid; gap: 6px; min-width: 0; align-content: start; }
 .pnl-note textarea {
   box-sizing: border-box;

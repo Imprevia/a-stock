@@ -130,7 +130,11 @@ describe('盈亏日历', () => {
       return response({ days: [
         { date: '2026-01-23', status: 'insufficient', issues: ['calendar-missing'], securities: [] },
         { date: '2026-01-22', status: 'estimated', issues: ['coverage-unconfirmed'], securities: [
-          { ...row, name: null, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 } },
+          { ...row, name: null, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 },
+            change_issues: [
+              { side: 'previous', date, reason: 'fuyao-history-rate-limited', retry_on: '2026-01-23' },
+              { side: 'current', date: '2026-01-22', reason: 'suspended-no-close' },
+            ] },
         ] },
         { date, status: 'ok', issues: [], securities: [{ ...row, note }] },
       ] })
@@ -140,7 +144,9 @@ describe('盈亏日历', () => {
     const { wrapper } = await page(path)
     expect(wrapper.findAll('section > div > h2').map(item => item.text())).toEqual(['2026-01-23', '2026-01-22', date])
     expect(wrapper.text()).toContain('交易日历待补')
-    expect(wrapper.text()).toContain('收盘价待核')
+    expect(wrapper.text()).toContain(`上一交易日（${date}）：收盘价待补，将自动重试`)
+    expect(wrapper.text()).toContain('当日（2026-01-22）：停牌，无收盘价')
+    expect(wrapper.text()).not.toContain('收盘价待核')
     expect(wrapper.text()).toContain('估算')
     expect(wrapper.text()).toContain('0.00%')
     expect(wrapper.text()).toContain('¥0.00')

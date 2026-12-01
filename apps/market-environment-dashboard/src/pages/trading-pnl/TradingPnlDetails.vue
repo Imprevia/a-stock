@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { currency, dayIssueLabels, errorMessage, ledgerRequest, statusText, type ReviewDay } from '../../trading-pnl'
+import { currency, dayIssueLabels, errorMessage, ledgerRequest, statusText, type ReviewChangeIssue, type ReviewDay } from '../../trading-pnl'
 import ReviewHeader from './ReviewHeader.vue'
 import ReviewNoteEditor from './ReviewNoteEditor.vue'
 import { useReviewMonth } from './useReviewMonth'
@@ -33,7 +33,15 @@ function direction(value: string | null) {
 }
 
 function percent(value: string | null) {
-  return value == null ? '—（收盘价待核）' : `${Number(value) > 0 ? '+' : ''}${value}%`
+  return value == null ? '—' : `${Number(value) > 0 ? '+' : ''}${value}%`
+}
+
+function changeIssueLabel(issue: ReviewChangeIssue) {
+  if (issue.side === 'calendar') return '上一交易日待核'
+  const side = issue.side === 'previous' ? '上一交易日' : '当日'
+  const reason = issue.reason === 'suspended-no-close' ? '停牌，无收盘价'
+    : issue.retry_on ? '收盘价待补，将自动重试' : '暂无合格收盘价'
+  return `${side}（${issue.date}）：${reason}`
 }
 
 watch(month, () => void load(), { immediate: true })
@@ -67,6 +75,10 @@ watch(month, () => void load(), { immediate: true })
           <div>
             <p class="pnl-muted">收盘涨跌幅</p>
             <strong :class="direction(row.change_pct)">{{ percent(row.change_pct) }}</strong>
+            <p v-for="issue in row.change_issues" :key="issue.side" class="pnl-muted pnl-review-change-issue">
+              {{ changeIssueLabel(issue) }}
+            </p>
+            <p v-if="row.change_pct == null && !row.change_issues?.length" class="pnl-muted">暂无合格收盘价</p>
             <p v-if="row.has_action" class="pnl-muted">有公司行动，涨跌幅口径可能与行情终端不同。</p>
           </div>
           <div>

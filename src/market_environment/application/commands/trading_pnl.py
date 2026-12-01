@@ -325,6 +325,8 @@ class TradingPnlCommands:
             if affected:
                 repo.clear_coverage(affected)
                 rebuild(repo, min(affected), revision)
+                if any(trade.filled_quantity for trade in accepted):
+                    repo.mark_review_work(min(affected))
                 repo.set_revision(revision)
             else:
                 revision = state["revision"]
@@ -471,6 +473,8 @@ class TradingPnlCommands:
             repo.correct_trade(identifier, trade, identity, revision)
             repo.clear_coverage(affected)
             rebuild(repo, min(affected), revision)
+            if trade.filled_quantity or original["data"]["filled_quantity"]:
+                repo.mark_review_work(min(affected))
             repo.audit(revision, {"kind": "correct", "id": identifier, "before": original["data"], "after": trade.model_dump(mode="json")})
             repo.set_revision(revision)
             return {"revision": revision, "affected_dates": [day.isoformat() for day in sorted(affected)]}

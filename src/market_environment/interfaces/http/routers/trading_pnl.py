@@ -52,6 +52,11 @@ class LedgerDateRange(LedgerInput):
     revision: Annotated[int, Field(ge=0)]
 
 
+class FuyaoBackfill(LedgerDateRange):
+    scope: Literal["valuations", "review-closes"] = "valuations"
+    preview: bool = False
+
+
 class Coverage(LedgerDateRange):
     kind: Literal["complete", "no-trades"]
 
@@ -245,8 +250,12 @@ def import_local_evidence(request: Request, data: EvidenceBatch):
 
 
 @router.post("/evidence/fuyao")
-def backfill_fuyao_evidence(request: Request, data: LedgerDateRange):
+def backfill_fuyao_evidence(request: Request, data: FuyaoBackfill):
     service = _request_container(request).commands.trading_pnl_backfill
     if service is None:
         raise HTTPException(503, "个人台账需要 PostgreSQL 环境")
+    if data.scope == "review-closes":
+        return _call(service.run_review, data.start, data.end, data.revision, data.preview)
+    if data.preview:
+        raise HTTPException(422, "仅逐股收盘价补齐支持预检")
     return _call(service.run, data.start, data.end, data.revision)

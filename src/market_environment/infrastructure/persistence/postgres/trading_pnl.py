@@ -409,6 +409,48 @@ class PostgresTradingPnl:
                          WHERE as_of BETWEEN :start AND :end""", start=start, end=end)
         return {(row["as_of"], row["security"]): row for row in rows}
 
+    def review_prices(self, keys):
+        if not keys:
+            return {}
+        rows = self._all("""SELECT evidence.* FROM jsonb_to_recordset(CAST(:keys AS jsonb)) AS wanted(as_of date, security text)
+            JOIN trading_pnl_review_prices AS evidence USING (as_of, security)""",
+            keys=_json([{"as_of": day.isoformat(), "security": security} for day, security in sorted(keys)]))
+        return {(row["as_of"], row["security"]): row for row in rows}
+
+    def put_review_prices(self, records):
+        if records:
+            self.connection.execute(text("""INSERT INTO trading_pnl_review_prices(as_of, security, close, source, reason, retry_on)
+                VALUES (:as_of, :security, :close, :source, :reason, :retry_on)
+                ON CONFLICT (as_of, security) DO UPDATE SET close=EXCLUDED.close, source=EXCLUDED.source,
+                    reason=EXCLUDED.reason, retry_on=EXCLUDED.retry_on
+                WHERE trading_pnl_review_prices.close IS NULL"""), list(records))
+
+    def mark_review_work(self, start: date) -> None:
+        self._write("""INSERT INTO trading_pnl_review_work(as_of, retry_on)
+            SELECT affected.as_of, affected.as_of FROM (
+                SELECT CAST(:start AS date) AS as_of
+                UNION SELECT as_of FROM trading_pnl_days WHERE as_of >= :start
+                UNION SELECT trade_date FROM trading_pnl_trades WHERE trade_date >= :start
+            ) AS affected
+            ON CONFLICT (as_of) DO UPDATE SET retry_on=least(trading_pnl_review_work.retry_on, EXCLUDED.retry_on)
+        """, start=start)
+
+    def due_review_days(self, through: date, limit: int):
+        return [row["as_of"] for row in self._all("""SELECT as_of FROM trading_pnl_review_work
+            WHERE as_of <= :through AND retry_on <= :through ORDER BY retry_on, as_of LIMIT :limit
+        """, through=through, limit=limit)]
+
+    def finish_review_work(self, dates):
+        finished = sorted(day for day, next_date in dates.items() if next_date is None)
+        if finished:
+            self._write("DELETE FROM trading_pnl_review_work WHERE as_of=ANY(:dates)", dates=finished)
+        pending = [{"as_of": day, "retry_on": next_date} for day, next_date in dates.items() if next_date is not None]
+        if pending:
+            self.connection.execute(text("""INSERT INTO trading_pnl_review_work(as_of, retry_on)
+                VALUES (:as_of, :retry_on)
+                ON CONFLICT (as_of) DO UPDATE SET retry_on=EXCLUDED.retry_on
+            """), pending)
+
     def put_review_note(self, day: date, security: str, body: str, expected: int):
         if expected == 0:
             return self._one("""INSERT INTO trading_pnl_review_notes(as_of, security, body, revision)
