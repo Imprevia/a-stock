@@ -121,6 +121,32 @@ export interface Position {
 
 export type LedgerRecord = TradeFields & { id: number; revision: number }
 
+export interface TradePage {
+  trades: {
+    id: number; date: string; security: string; name: string; side: 'buy' | 'sell'; status: string
+    filled_quantity: number; price: string | null; amount: string | null; settlement_amount?: string | null
+  }[]
+  next_before: { date: string; id: number } | null
+}
+
+export interface ReviewNote {
+  text: string
+  revision: number
+}
+
+export interface SecurityReview {
+  security: string
+  name: string | null
+  pnl: string | null
+  change_pct: string | null
+  has_action: boolean
+  note: ReviewNote
+}
+
+export type ReviewDay = Pick<DaySummary, 'date' | 'status' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues'> & {
+  securities: SecurityReview[]
+}
+
 export interface LedgerDay extends DaySummary {
   previous_date: string | null
   opening: Position[]
@@ -166,15 +192,16 @@ export const LEDGER_API = '/api/trading-pnl'
 export class LedgerError extends Error {
   constructor(message: string, public readonly status: number, public readonly detail?: {
     added?: MarketBackfillResult['added']
+    note?: ReviewNote
   }) {
     super(message)
   }
 }
 
-export async function ledgerRequest<T>(path: string, body?: unknown): Promise<T> {
+export async function ledgerRequest<T>(path: string, body?: unknown, method: 'POST' | 'PUT' = 'POST'): Promise<T> {
   const form = body instanceof FormData
   const response = await fetch(`${LEDGER_API}${path}`, body === undefined ? {} : {
-    method: 'POST',
+    method,
     headers: form ? undefined : { 'Content-Type': 'application/json' },
     body: form ? body : JSON.stringify(body),
   })
@@ -253,7 +280,7 @@ function actionIssueDetails(issues: string[]): string[] {
   return issues.filter(issue => !issue.startsWith('missing-actions:') || !detailed.has(issue.split(':')[1]))
 }
 
-export function dayIssueLabels(day: DaySummary): string[] {
+export function dayIssueLabels(day: Pick<DaySummary, 'date' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues'>): string[] {
   const issues = actionIssueDetails(day.issues).map(issueLabel)
   if (day.blocking_coverage_date && day.blocking_coverage_date < day.date) {
     issues.push(issueLabel(`coverage-blocked:${day.blocking_coverage_date}`))

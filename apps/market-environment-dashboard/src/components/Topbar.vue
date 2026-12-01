@@ -30,6 +30,8 @@ const breadcrumbLeaf = computed(() => {
   if (route.path.startsWith('/data-collection')) return '数据采集'
   if (route.path.startsWith('/settings')) return '日期与时间'
   if (route.name === 'trading-pnl-day') return '交易明细'
+  if (route.name === 'trading-pnl-trades') return '交易记录'
+  if (route.name === 'trading-pnl-details') return '盈亏日历详情'
   if (route.name === 'trading-pnl-import') return '导入交易截图'
   if (route.name === 'trading-pnl-calendar') return '盈亏日历'
   return ''

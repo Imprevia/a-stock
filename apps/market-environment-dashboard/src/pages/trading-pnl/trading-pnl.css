@@ -122,6 +122,33 @@
 .pnl-trade-extra .pnl-fields { margin-top: 8px; }
 .pnl-page .pnl-check { display: flex; align-items: center; gap: 6px; min-height: 40px; }
 .pnl-select-decision { max-width: 23rem; }
+.pnl-review-list { display: grid; gap: 12px; list-style: none; margin: 0; padding: 0; }
+.pnl-review-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.1fr) minmax(0, 2fr);
+  gap: 12px;
+  min-width: 0;
+  padding: 12px;
+  background: #f5f8fb;
+  border-radius: 8px;
+}
+.pnl-note { display: grid; gap: 6px; min-width: 0; align-content: start; }
+.pnl-note textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #acbbca;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--pnl-ink);
+  padding: 8px;
+  font: inherit;
+  resize: vertical;
+}
+@media (max-width: 670px) {
+  .pnl-review-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pnl-review-row > :first-child, .pnl-review-row > .pnl-note { grid-column: 1 / -1; }
+}
 
 @media (max-width: 550px) {
   .pnl-panel { padding: 10px; }

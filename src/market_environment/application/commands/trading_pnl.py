@@ -13,7 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from ...domain.analysis.trading_pnl import money
 from ...domain.models.trading_pnl import EvidenceBatch, FundingConfirmation, LedgerDate, Opening, Security, Trade
 from ..ports.trading_pnl import RecognizedScreenshot, Row, TradingPnlRepository, TradingPnlStore
-from ..queries.trading_pnl import LocalSessions, day_range
+from ..queries.trading_pnl import LocalSessions, day_range, review_note, review_securities
 from .trading_pnl_projection import rebuild
 
 
@@ -474,6 +474,23 @@ class TradingPnlCommands:
             repo.audit(revision, {"kind": "correct", "id": identifier, "before": original["data"], "after": trade.model_dump(mode="json")})
             repo.set_revision(revision)
             return {"revision": revision, "affected_dates": [day.isoformat() for day in sorted(affected)]}
+
+    def save_review_note(self, day: date, security: str, body: str, expected: int, settled_through: date) -> dict:
+        with self.store(write=True) as repo:
+            opening = repo.state(lock=True)["opening_date"]
+            if opening is None or not opening < day <= min(self.today(), settled_through):
+                raise PnlCommandError("找不到可备注的证券日", 404)
+            calendar = LocalSessions(repo.sessions(day - timedelta(days=32), day + timedelta(days=32)))
+            projection = next((row["data"] for row in repo.days(day, day)), {})
+            if calendar.closed(day) or security not in review_securities(
+                projection, repo.filled_securities(day, day).get(day, set()),
+            ):
+                raise PnlCommandError("找不到可备注的证券日", 404)
+            saved = repo.put_review_note(day, security, body, expected)
+            if saved is None:
+                current = review_note(repo.review_notes(day, day).get((day, security)))
+                raise PnlCommandError("备注已被其他页面更新，请核对后再保存", 409, detail={"note": current})
+            return review_note(saved)
 
     def import_evidence(self, batch: EvidenceBatch) -> dict:
         days = [record.date for record in [*batch.sessions, *batch.valuations]]

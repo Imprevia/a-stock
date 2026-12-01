@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from datetime import date
 from typing import Annotated, Literal
 
@@ -14,13 +15,14 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from ....application.commands.trading_pnl import PnlCommandError
 from ....domain.models.trading_pnl import (
     MAX_IMAGE_BYTES, MAX_IMAGES, EvidenceBatch, FundingConfirmation, LedgerDate, LedgerInput, LedgerUnavailable, Opening,
-    ScreenshotError, Trade,
+    ScreenshotError, Security, Trade,
 )
 from ..dependencies import _request_container
 
 
 DraftId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+Month = Annotated[str, Query(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")]
 
 
 class DraftEdit(LedgerInput):
@@ -64,6 +66,11 @@ class Correction(LedgerInput):
     keep_distinct: bool = False
 
 
+class ReviewNote(LedgerInput):
+    text: Annotated[str, StringConstraints(max_length=1000, pattern=r"^[^\x00]*$")]
+    revision: Annotated[int, Field(ge=0, lt=2**63 - 1)]
+
+
 def _no_cache(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
@@ -104,6 +111,33 @@ async def _bounded_upload(request: Request):
 def month_summary(request: Request, month: Annotated[str, Path(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")]):
     year, number = (int(part) for part in month.split("-"))
     return _call(_service(request).month, year, number)
+
+
+def _month_bounds(month: str) -> tuple[date, date]:
+    start = date.fromisoformat(f"{month}-01")
+    return start, start.replace(day=monthrange(start.year, start.month)[1])
+
+
+@router.get("/trades")
+def trade_records(request: Request, month: Month, before_date: LedgerDate | None = None,
+                  before_id: Annotated[int, Query(gt=0, le=2**63 - 1)] | None = None,
+                  limit: Annotated[int, Query(ge=1, le=100)] = 50):
+    start, end = _month_bounds(month)
+    if (before_date is None) != (before_id is None) or before_date is not None and not start <= before_date <= end:
+        raise HTTPException(422, "分页游标须包含所选月份的日期和记录编号")
+    before = (before_date, before_id) if before_date is not None and before_id is not None else None
+    return _call(_service(request).trades, start, end, before, limit)
+
+
+@router.get("/details")
+def review_details(request: Request, month: Month):
+    return _call(_service(request).details, *_month_bounds(month))
+
+
+@router.put("/details/{day}/{security}/note")
+def save_review_note(request: Request, day: LedgerDate, security: Security, data: ReviewNote):
+    return _call(_service(request, write=True).save_review_note, day, security, data.text, data.revision,
+                 _service(request).settled_through())
 
 
 @router.get("/days/{day}")

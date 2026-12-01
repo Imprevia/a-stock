@@ -734,6 +734,8 @@ active-direction 采集在通过既有字段、样本数和成交额非递增校
 回滚顺序为先回滚前端五视图，再停用工作台 endpoint/materializer；保留 `topStocks`、`researchRows`、旧聚合、PostgreSQL 历史和 task 记录，不删除数据、不执行自动回填。该变更不新增 CronJob、调度或生产写路径。
 ## 个人交易盈亏日历
 
+月历复盘页在个人台账接口内按月份批量读取流水和本地持仓、估值证据。逐股盈亏使用月历同一口径；收盘涨跌另外匹配精确交易日的不复权行情。逐股备注以交易日和证券代码为键写入独立 PostgreSQL 表，使用独立版本控制并发，不改变台账 revision 或持仓投影。见[复盘页面执行计划](exec-plans/active/add-trading-pnl-review-pages.md)。
+
 截图草稿区分原图金额和已核实的口径。台账继续使用未扣费成交额作为成交事实，交易 JSON 可带经核实的结算金额和来源。预览、提交和更正使用同一金额校验，费用聚合使用已核结算差额和可证实分项。持仓投影与账户概览共享净现金结果。
 
 月历和日期明细在同一只读查询中关联已入账成交与估算证据。账户概览按最新已结算日计算，并携带依赖的最早持仓缺项。实现范围和验收见 [截图结算金额与盈亏](exec-plans/active/fix-trading-pnl-screenshot-settlement.md)。

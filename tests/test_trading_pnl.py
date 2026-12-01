@@ -322,6 +322,8 @@ def ledger_db(request):
             revisions = ["0009_trading_pnl", "0010_pnl_calculation", "0011_pnl_account"]
             if getattr(request, "param", None) != "before-recognition":
                 revisions.append("0012_pnl_recognition")
+                if getattr(request, "param", None) != "before-review-notes":
+                    revisions.append("0013_pnl_review_notes")
             for revision in revisions:
                 upgrade_ledger_revision(connection, revision)
                 if revision == "0009_trading_pnl" and getattr(request, "param", False) is True:
@@ -431,6 +433,176 @@ def set_up(client):
     post(client, "/evidence", {"sessions": [session("2026-01-20"), session("2026-01-21", "2026-01-20"),
         session("2026-01-22", "2026-01-21"), session("2026-01-23", "2026-01-22"),
         session("2026-01-26", is_session=False), session("2026-01-27", "2026-01-23")]})
+
+
+def test_month_trade_records_paginate_by_date_and_id(ledger_db):
+    records = [trade(date="2026-01-22", status="canceled", filled_quantity=0, price=None, amount=None),
+               trade(), trade(price="97.96", amount="9796.00")]
+
+    def recognize(blob):
+        rows = [{"fields": row.model_dump(mode="json")} for row in records]
+        return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, [])
+
+    client = ledger_client(ledger_db, recognize)
+    set_up(client)
+    draft = upload(client, b"review-trade-records")
+    assert get(client, "/trades?month=2026-01")["trades"] == []
+    for row in draft["images"][0]["rows"]:
+        row["fields"]["name"] = "样本股"
+    post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    before = ""
+    collected = []
+    for _ in records:
+        page = get(client, f"/trades?month=2026-01&limit=1{before}")
+        collected.extend(page["trades"])
+        cursor = page["next_before"]
+        if cursor:
+            before = f"&before_date={cursor['date']}&before_id={cursor['id']}"
+    assert cursor is None
+    assert [row["date"] for row in collected] == ["2026-01-22", "2026-01-21", "2026-01-21"]
+    assert collected[0]["status"] == "canceled"
+    single_day = get(client, "/days/2026-01-21")["trades"]
+    assert [row["id"] for row in collected[1:]] == [row["id"] for row in reversed(single_day)]
+    assert get(client, "/trades?month=2026-02") == {"trades": [], "next_before": None}
+    for query in ("month=2026-13", "month=2026-01&limit=101", "month=2026-01&before_id=1",
+                  "month=2026-01&before_date=2025-12-31&before_id=1"):
+        assert client.get(f"/api/trading-pnl/trades?{query}").status_code == 422
+
+
+def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledger_db):
+    previous, monday, tuesday, wednesday, thursday, friday = (
+        "2026-02-27", "2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06",
+    )
+    first, second, sold, bought, superseded = "000001.SZ", "000002.SZ", "000003.SZ", CODE, "000004.SZ"
+    records = [
+        trade(date=monday, security=sold, side="sell", filled_quantity=1, price="10", amount="10"),
+        trade(date=monday, price="10.60", filled_quantity=40, amount="424", commission="2", trade_id="first"),
+        trade(date=monday, price="10.60", filled_quantity=60, amount="636", commission="3", trade_id="second"),
+        trade(date=wednesday, security=superseded, price="10.60", amount="1060"),
+        trade(date=friday, price="10.60", amount="1060"),
+    ]
+
+    def recognize(blob):
+        rows = [{"fields": row.model_dump(mode="json")} for row in records[:4]]
+        return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, [])
+
+    def close(day, code, price, **kwargs):
+        return {**valuation(day, price, **kwargs), "security": code}
+
+    client = ledger_client(ledger_db, recognize, settled=date.fromisoformat(thursday))
+    post(client, "/opening", {"date": previous, "positions": {first: 1, second: 1, sold: 1}})
+    listing = [previous, monday, tuesday, wednesday, thursday, friday]
+    evidence = {
+        "sessions": [session(day, listing[index - 1] if index else None) for index, day in enumerate(listing)],
+        "valuations": (
+            [close(previous, code, "10") for code in (first, second, sold, bought)]
+            + [close(monday, first, "10.004"), close(monday, second, "10.004"), close(monday, sold, "9"),
+               close(monday, bought, "10.50"), close(tuesday, first, "10.004", kind="suspended-valuation"),
+               close(tuesday, second, "10.004", cash="1"), close(tuesday, bought, "10.50")]
+        ),
+    }
+    post(client, "/evidence", evidence)
+    draft = upload(client, b"review-multiple-securities")
+    committed = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    post(client, "/coverage", {"start": monday, "end": monday, "kind": "complete", "revision": committed["revision"]})
+    with trading_pnl_store(ledger_db)(write=True) as repo:
+        repo.set_calculation_horizon(committed["batch_id"], date.fromisoformat(thursday))
+        digest = draft["images"][0]["digest"]
+        repo.put_trade(records[-1], digest, 100, None, repo.state()["revision"])
+    post(client, "/evidence", {"valuations": [close(tuesday, bought, "10.50")]})
+
+    statements = []
+
+    def listener(conn, cursor, statement, *args):
+        statements.append(statement.strip().split()[0])
+
+    event.listen(ledger_db, "before_cursor_execute", listener)
+    try:
+        response = get(client, "/details?month=2026-03")
+    finally:
+        event.remove(ledger_db, "before_cursor_execute", listener)
+    assert set(statements) <= {"SELECT", "SET", "SHOW"}
+    days = {row["date"]: row for row in response["days"]}
+    assert list(days) == [thursday, wednesday, tuesday, monday]
+    rows = {row["security"]: row for row in days[monday]["securities"]}
+    assert list(rows) == sorted((first, second, sold, bought))
+    assert [rows[code]["pnl"] for code in (first, second, sold, bought)] == ["0.01", "0.00", "-5.00", "-15.00"]
+    assert rows[bought]["change_pct"] == "5.00" and rows[sold]["change_pct"] == "-10.00"
+
+    rows = {row["security"]: row for row in days[tuesday]["securities"]}
+    assert days[tuesday]["status"] == "estimated"
+    assert rows[first]["change_pct"] is None and rows[first]["pnl"] == "0.00"
+    assert rows[second]["has_action"] and rows[second]["pnl"] == "1.00"
+    assert rows[bought]["change_pct"] == "0.00" and rows[bought]["pnl"] == "0.00"
+    assert all(row["pnl"] is None for row in days[wednesday]["securities"])
+    assert superseded in {row["security"] for row in days[wednesday]["securities"]}
+    assert days[thursday]["issues"] and days[thursday]["securities"] == []
+
+    calendar = {row["date"]: row for row in get(client, "/months/2026-03")["days"]}
+    for as_of in (monday, tuesday):
+        expected = calendar[as_of]["pnl"] or calendar[as_of]["estimated_pnl"]
+        assert expected is not None
+        assert sum(Decimal(row["pnl"]) for row in days[as_of]["securities"]) == Decimal(expected)
+        day = get(client, f"/days/{as_of}")
+        assert day["status"] == days[as_of]["status"] and expected == (day["pnl"] or day["estimated_pnl"])
+
+
+@pytest.mark.parametrize("ledger_db", ["before-review-notes"], indirect=True)
+def test_review_note_migration_versions_and_replay(ledger_db):
+    client = ledger_client(ledger_db)
+    set_up(client)
+    draft = upload(client, b"review-note-migration")
+    committed = post(client, f"/drafts/{draft['id']}/confirm", confirmation(draft))
+    identifier = committed["saved"][0]["id"]
+    original = get(client, f"/days/{DAY}")
+    with ledger_db.begin() as connection:
+        upgrade_ledger_revision(connection, "0013_pnl_review_notes")
+    other_client = ledger_client(ledger_db)
+    assert get(other_client, f"/days/{DAY}") == original
+    assert get(client, "/trades?month=2026-01")["trades"][0]["id"] == identifier
+    path = f"/api/trading-pnl/details/{DAY}/{CODE}/note"
+
+    def read_note(client):
+        days = get(client, "/details?month=2026-01")["days"]
+        return next((row["note"] for day in days if day["date"] == str(DAY)
+                     for row in day["securities"] if row["security"] == CODE), None)
+
+    def put(client, revision, body, status=200, url=path):
+        response = client.put(url, json={"text": body, "revision": revision})
+        assert response.status_code == status, response.text
+        return response.json()
+
+    assert read_note(client) == {"text": "", "revision": 0}
+    assert put(client, 0, "观察承接\n<em>原文</em>") == {"text": "观察承接\n<em>原文</em>", "revision": 1}
+    assert read_note(other_client)["revision"] == 1
+    assert put(other_client, 1, "继续观察")["revision"] == 2
+    assert put(client, 1, "旧页面", 409)["detail"]["note"] == {"text": "继续观察", "revision": 2}
+    assert get(client, f"/days/{DAY}") == original
+    assert read_note(client)["text"] == "继续观察"
+    put(client, 2, "字" * 1001, 422)
+    put(client, 2, "A\0B", 422)
+    put(client, 2, "无效", 422, path.replace(CODE, "XYZ"))
+    put(client, 2, "无效", 422, path.replace(str(DAY), "2026-02-30"))
+    put(client, 0, "无持仓", 404, path.replace(CODE, "000001.SZ"))
+
+    evidence_revision = post(client, "/evidence", {"valuations": [valuation(str(DAY), "102.50")]})["revision"]
+    post(client, "/coverage", {"start": str(DAY), "end": str(DAY), "kind": "complete", "revision": evidence_revision})
+    assert get(client, f"/days/{DAY}")["status"] == "ok"
+    assert read_note(client)["revision"] == 2
+    correction = f"/trades/{identifier}/correction"
+    moved = trade(date="2026-01-22").model_dump(mode="json")
+    revision = get(client, f"/days/{DAY}")["trades"][0]["revision"]
+    post(client, correction, {"trade": moved, "revision": revision})
+    assert read_note(client) is None
+    days = get(client, "/details?month=2026-01")["days"]
+    next_day = next(day for day in days if day["date"] == "2026-01-22")
+    assert next_day["securities"][0]["note"] == {"text": "", "revision": 0}
+    put(client, 2, "记录已移除", 404)
+    revision = get(client, "/days/2026-01-22")["trades"][0]["revision"]
+    post(client, correction, {"trade": trade().model_dump(mode="json"), "revision": revision})
+    assert read_note(client)["text"] == "继续观察"
+    assert put(client, 2, "") == {"text": "", "revision": 3}
+    assert read_note(other_client) == {"text": "", "revision": 3}
 
 
 @pytest.mark.parametrize("ledger_db", [True], indirect=True)

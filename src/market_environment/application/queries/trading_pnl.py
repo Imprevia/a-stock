@@ -9,7 +9,7 @@ from decimal import Decimal
 from functools import cache
 from typing import Mapping
 
-from ...domain.analysis.trading_pnl import ZERO, money, value_positions
+from ...domain.analysis.trading_pnl import ZERO, money, security_pnl, value_positions
 from ...trading_sessions import TradingDayResolver, validate_actual_session_date
 from ..ports.trading_pnl import (
     ACTION_RETRY_REASONS, ACTION_REVIEW_REASONS, RETRYABLE_PNL_REASONS, TradingPnlRepository, TradingPnlStore,
@@ -47,12 +47,29 @@ def day_range(start: date, end: date):
         yield start + timedelta(days=step)
 
 
+def review_securities(projection: dict, fills: set[str]) -> set[str]:
+    return set(projection.get("opening") or {}) | set(projection.get("closing") or {}) | fills
+
+
+def review_note(row: Mapping | None) -> dict:
+    return {"text": row["text"], "revision": row["revision"]} if row is not None else {"text": "", "revision": 0}
+
+
 class TradingPnlQueries:
     def __init__(self, store: TradingPnlStore, today: Callable[[], date],
                  settled_through: Callable[[], date] | None = None) -> None:
         self.store = store
         self.today = today
         self.settled_through = settled_through or today
+
+    def trades(self, start: date, end: date, before: tuple[date, int] | None, limit: int) -> dict:
+        with self.store() as repo:
+            rows = repo.trade_page(start, end, limit + 1, before)
+            page = rows[:limit]
+            return {
+                "trades": [{**row["data"], "id": row["id"]} for row in page],
+                "next_before": {"date": page[-1]["trade_date"], "id": page[-1]["id"]} if len(rows) > limit else None,
+            }
 
     def batch_coverage(self, batch_id: str) -> dict | None:
         with self.store() as repo:
@@ -61,6 +78,65 @@ class TradingPnlQueries:
                 return None
             coverage = repo.coverage(affected[0], affected[-1])
             return {"revision": repo.state()["revision"], "pending_dates": [day for day in affected if day not in coverage]}
+
+    def details(self, start: date, end: date) -> dict:
+        with self.store() as repo:
+            state = repo.state()
+            cutoff = min(end, self.today(), self.settled_through())
+            if state["opening_date"] is None or state["opening_date"] >= cutoff:
+                return {"days": []}
+            start = max(start, state["opening_date"] + timedelta(days=1))
+            if start > cutoff:
+                return {"days": []}
+            calendar = LocalSessions(repo.sessions(start - timedelta(days=32), cutoff + timedelta(days=32)))
+            rows = {row["as_of"]: row["data"] for row in repo.days(start, cutoff)}
+            fills = repo.filled_securities(start, cutoff)
+            prices = self._prices(repo, rows, start, cutoff)
+            estimate_range = (repo.calculation_start(), repo.calculation_horizon())
+            action_issue = self._action_issue_lookup(repo)
+            candidates = {
+                day: review_securities(rows.get(day, {}), fills.get(day, set()))
+                for day in day_range(start, cutoff)
+                if not calendar.closed(day) and (
+                    day in fills or day in rows or calendar.resolution(day, require_previous=False).sufficient
+                )
+            }
+            previous_dates = {day: resolution.previous_as_of for day in candidates
+                              if (resolution := calendar.resolution(day)).sufficient}
+            quote_keys = {(as_of, security) for day, securities in candidates.items() if day in previous_dates
+                          for as_of in (day, previous_dates[day]) for security in securities}
+            original = self._prices(repo, {}, start, cutoff, keys=quote_keys, original_only=True)
+            actions = repo.valuations(start, cutoff) if candidates else {}
+            notes = repo.review_notes(start, cutoff) if candidates else {}
+            names: dict[tuple[date, str], set[str]] = {}
+            for row in repo.screenshot_security_names({(day, code) for day, codes in candidates.items() for code in codes}):
+                names.setdefault((row["as_of"], row["security"]), set()).add(row["name"])
+            result = []
+            for day, securities in reversed(candidates.items()):
+                daily = self._value(day, state, calendar, rows.get(day), prices, estimate_range, action_issue)
+                total = daily["pnl"] if daily["status"] == "ok" else daily["estimated_pnl"]
+                if not securities and daily["status"] != "insufficient":
+                    continue
+                amounts = security_pnl(day, daily["previous_date"], rows[day], prices, total) if total is not None else {}
+                entries = []
+                for security in sorted(securities):
+                    before = original.get((previous_dates.get(day), security))
+                    current = original.get((day, security))
+                    change = money((current["close"] / before["close"] - 1) * 100) if before and current else None
+                    action = actions.get((day, security))
+                    labels = names.get((day, security), set())
+                    entries.append({
+                        "security": security, "name": next(iter(labels)) if len(labels) == 1 else None,
+                        "pnl": amounts.get(security), "change_pct": change,
+                        "has_action": bool(action and action.actions_confirmed and (action.share_delta or action.cash_adjustment)),
+                        "note": review_note(notes.get((day, security))),
+                    })
+                result.append({
+                    "date": day, "status": daily["status"], "issues": daily["issues"],
+                    "blocking_holdings_date": daily["blocking_holdings_date"],
+                    "blocking_holdings_issues": daily["blocking_holdings_issues"], "securities": entries,
+                })
+            return {"days": result}
 
     def month(self, year: int, month: int) -> dict:
         start = date(year, month, 1)
@@ -384,7 +460,7 @@ class TradingPnlQueries:
 
     @classmethod
     def _prices(cls, repo: TradingPnlRepository, rows: Mapping[date, dict], start: date, end: date, *,
-                keys: set[tuple[date, str]] | None = None) -> dict:
+                keys: set[tuple[date, str]] | None = None, original_only: bool = False) -> dict:
         if keys is None:
             keys = cls._valuation_keys(rows)
         if not keys:
@@ -399,7 +475,7 @@ class TradingPnlQueries:
                 prices.setdefault(key, {"close": price, "source": f'{row["source"]} · {row["source_revision"]}',
                                         "price_kind": "original-close"})
         for key, row in repo.valuations(start, end).items():
-            if row.close is not None and key in keys:
+            if row.close is not None and key in keys and (not original_only or row.price_kind == "original-close"):
                 candidate = {"close": row.close, "source": row.price_source or row.source, "price_kind": row.price_kind}
                 if row.price_kind == "suspended-valuation":
                     prices[key] = candidate

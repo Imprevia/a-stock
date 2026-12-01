@@ -9,6 +9,7 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`add-trading-pnl-review-pages`](add-trading-pnl-review-pages.md) | Codex | 本地验收完成，OpenSpec 已归档（8/8） | 2026-12-01 |
 | [`fix-scheduled-trading-pnl-evidence`](fix-scheduled-trading-pnl-evidence.md) | Codex | 生产验收通过，OpenSpec 已归档（9/9） | 2026-11-30 |
 | [`document-agent-trade-entry`](document-agent-trade-entry.md) | Codex | 文档编写和离线验证完成 | 2026-11-30 |
 | [`restore-trading-pnl-continuity`](restore-trading-pnl-continuity.md) | Codex | 已发布并恢复历史盈亏，168 天估算已验收 | 2026-11-30 |

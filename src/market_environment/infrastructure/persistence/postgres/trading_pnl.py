@@ -352,6 +352,39 @@ class PostgresTradingPnl:
             """SELECT DISTINCT trade_date FROM trading_pnl_trades WHERE trade_date BETWEEN :start AND :end
                AND CAST(data->>'filled_quantity' AS BIGINT) > 0""", start=start, end=end)}
 
+    def trade_page(self, start: date, end: date, limit: int, before: tuple[date, int] | None):
+        before_day, before_id = before or (None, None)
+        return self._all("""SELECT id, trade_date, data FROM trading_pnl_trades
+                         WHERE trade_date BETWEEN :start AND :end
+                           AND (CAST(:before_day AS date) IS NULL
+                                OR (trade_date, id) < (CAST(:before_day AS date), CAST(:before_id AS bigint)))
+                         ORDER BY trade_date DESC, id DESC LIMIT :limit""",
+                         start=start, end=end, before_day=before_day, before_id=before_id, limit=limit)
+
+    def filled_securities(self, start: date, end: date) -> dict[date, set[str]]:
+        rows = self._all("""SELECT DISTINCT trade_date, security FROM trading_pnl_trades
+                         WHERE trade_date BETWEEN :start AND :end
+                         AND CAST(data->>'filled_quantity' AS bigint) > 0""", start=start, end=end)
+        result: dict[date, set[str]] = {}
+        for row in rows:
+            result.setdefault(row["trade_date"], set()).add(row["security"])
+        return result
+
+    def review_notes(self, start: date, end: date):
+        rows = self._all("""SELECT as_of, security, body AS text, revision FROM trading_pnl_review_notes
+                         WHERE as_of BETWEEN :start AND :end""", start=start, end=end)
+        return {(row["as_of"], row["security"]): row for row in rows}
+
+    def put_review_note(self, day: date, security: str, body: str, expected: int):
+        if expected == 0:
+            return self._one("""INSERT INTO trading_pnl_review_notes(as_of, security, body, revision)
+                             VALUES (:day, :security, :body, 1) ON CONFLICT (as_of, security) DO NOTHING
+                             RETURNING body AS text, revision""", day=day, security=security, body=body)
+        return self._one("""UPDATE trading_pnl_review_notes
+                         SET body=:body, revision=revision+1, updated_at=CURRENT_TIMESTAMP
+                         WHERE as_of=:day AND security=:security AND revision=:expected
+                         RETURNING body AS text, revision""", day=day, security=security, body=body, expected=expected)
+
     def coverage(self, start: date, end: date) -> dict[date, str]:
         return {row["as_of"]: row["kind"] for row in self._all(
             "SELECT as_of, kind FROM trading_pnl_coverage WHERE as_of BETWEEN :start AND :end", start=start, end=end)}

@@ -222,9 +222,13 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
         <h1 id="pnl-calendar-title">盈亏日历</h1>
         <p>模拟交易 · 含持仓涨跌的当日总盈亏</p>
       </div>
-      <RouterLink class="pnl-button pnl-primary" :to="{ name: 'trading-pnl-import', query: { month } }">
-        <Upload :size="17" aria-hidden="true" /> 导入交易截图
-      </RouterLink>
+      <nav class="pnl-inline" aria-label="交易复盘入口">
+        <RouterLink class="pnl-button" :to="{ name: 'trading-pnl-trades', query: resultQuery }">交易记录</RouterLink>
+        <RouterLink class="pnl-button" :to="{ name: 'trading-pnl-details', query: resultQuery }">盈亏日历详情</RouterLink>
+        <RouterLink class="pnl-button pnl-primary" :to="{ name: 'trading-pnl-import', query: { month } }">
+          <Upload :size="17" aria-hidden="true" /> 导入交易截图
+        </RouterLink>
+      </nav>
     </header>
     <p v-if="error" class="pnl-message pnl-error" role="alert">{{ error }} <button type="button" class="pnl-button" @click="load">刷新</button></p>
     <p v-if="notice" class="pnl-message" role="status">{{ notice }}</p>

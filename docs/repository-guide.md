@@ -2,6 +2,8 @@
 
 交易截图识别由 Tesseract 适配器、台账草稿命令及导入页组成。识别版本与同日名称证据的存取在台账 PostgreSQL repository，变更见 [截图识别执行计划](exec-plans/active/improve-trading-pnl-screenshot-recognition.md)。
 
+盈亏复盘页面、跨日流水查询、逐股金额和备注存储见[复盘页面执行计划](exec-plans/active/add-trading-pnl-review-pages.md)。
+
 截图结算金额由草稿命令和交易模型校验，成交费用在领域层汇总，月历与明细共用只读证据查询。对应验收见 [截图结算金额与盈亏执行计划](exec-plans/active/fix-trading-pnl-screenshot-settlement.md)。
 
 盈亏恢复涉及计算命令、持仓投影、本地查询、台账 API 和 Vue 入账结果及月历。对应验收见[连续性恢复执行计划](exec-plans/active/restore-trading-pnl-continuity.md)。

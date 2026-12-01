@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import TradingPnlCalendar from './TradingPnlCalendar.vue'
 import TradingPnlDay from './TradingPnlDay.vue'
 import TradingPnlImport from './TradingPnlImport.vue'
+import TradingPnlTrades from './TradingPnlTrades.vue'
+import TradingPnlDetails from './TradingPnlDetails.vue'
 import type { CalculationResult, Draft, ImportResult } from '../../trading-pnl'
 
 const date = '2026-01-21'
@@ -36,6 +38,8 @@ async function page(path: string) {
     { path: '/trading-pnl', name: 'trading-pnl-calendar', component: TradingPnlCalendar },
     { path: '/trading-pnl/day/:date', name: 'trading-pnl-day', component: TradingPnlDay },
     { path: '/trading-pnl/import', name: 'trading-pnl-import', component: TradingPnlImport },
+    { path: '/trading-pnl/trades', name: 'trading-pnl-trades', component: TradingPnlTrades },
+    { path: '/trading-pnl/details', name: 'trading-pnl-details', component: TradingPnlDetails },
   ] })
   await router.push(path)
   const wrapper = mount(defineComponent({ components: { RouterView }, template: '<RouterView />' }), { global: { plugins: [router] } })
@@ -66,6 +70,111 @@ function button(wrapper: Awaited<ReturnType<typeof page>>['wrapper'], label: str
 }
 
 describe('盈亏日历', () => {
+  it('从所选月份打开跨日流水并分页，切月可重试和返回', async () => {
+    let fail = true
+    const sample = { ...draft.images[0]!.rows[0]!.fields, id: 9 }
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.endsWith('/months/2026-01')) return response(january)
+      if (url.endsWith('/months/2026-02')) return response({ ...january, month: '2026-02', days: [] })
+      if (url.includes('/days/')) return response(day)
+      if (url.includes('before_id=9')) return response({ trades: [{ ...sample, id: 8, date: '2026-01-20' }], next_before: null })
+      if (url.endsWith('month=2026-01')) return response({ trades: [sample], next_before: { date, id: 9 } })
+      if (fail) {
+        fail = false
+        return response({ detail: '暂时无法读取' }, 503)
+      }
+      return response({ trades: [], next_before: null })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const { wrapper, router } = await page('/trading-pnl?month=2026-01')
+    const links = wrapper.get('[aria-label="交易复盘入口"]').findAll('a')
+    expect(links.map(link => link.attributes('href'))).toEqual([
+      '/trading-pnl/trades?month=2026-01', '/trading-pnl/details?month=2026-01', '/trading-pnl/import?month=2026-01',
+    ])
+    await links[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('tbody a').attributes('href')).toBe('/trading-pnl/day/2026-01-21?month=2026-01')
+    await button(wrapper, '加载更多记录').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('tbody a').map(link => link.text())).toEqual([date, '2026-01-20'])
+    await wrapper.get('[aria-label="下一月"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('暂时无法读取')
+    await button(wrapper, '重试').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('该月暂无已入账记录')
+    await wrapper.get('a.pnl-back').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/trading-pnl?month=2026-02')
+    wrapper.unmount()
+    const refreshed = await page('/trading-pnl/trades?month=2026-02')
+    expect(refreshed.wrapper.text()).toContain('该月暂无已入账记录')
+    refreshed.wrapper.unmount()
+  })
+
+  it('逐股显示估算、零与缺项，备注以纯文本保存并处理冲突', async () => {
+    let note = { text: '', revision: 0 }
+    const row = { security: '603019.SH', name: '测试股票', pnl: '0.00', change_pct: '0.00', has_action: false }
+    let offline = true
+    const fetcher = vi.fn(async (_url: string, options?: RequestInit) => {
+      if (options?.method === 'PUT') {
+        if (offline) {
+          offline = false
+          throw new Error('网络不可用')
+        }
+        const data = JSON.parse(String(options.body))
+        if (data.revision !== note.revision) return response({ detail: { message: '备注已被其他页面更新', note } }, 409)
+        note = { text: data.text, revision: note.revision + 1 }
+        return response(note)
+      }
+      return response({ days: [
+        { date: '2026-01-23', status: 'insufficient', issues: ['calendar-missing'], securities: [] },
+        { date: '2026-01-22', status: 'estimated', issues: ['coverage-unconfirmed'], securities: [
+          { ...row, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 } },
+        ] },
+        { date, status: 'ok', issues: [], securities: [{ ...row, note }] },
+      ] })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const path = '/trading-pnl/details?month=2026-01'
+    const { wrapper } = await page(path)
+    expect(wrapper.findAll('section > div > h2').map(item => item.text())).toEqual(['2026-01-23', '2026-01-22', date])
+    expect(wrapper.text()).toContain('交易日历待补')
+    expect(wrapper.text()).toContain('收盘价待核')
+    expect(wrapper.text()).toContain('估算')
+    expect(wrapper.text()).toContain('0.00%')
+    expect(wrapper.text()).toContain('¥0.00')
+    const section = () => wrapper.get(`[aria-labelledby="pnl-review-${date}"]`)
+    await section().get('button').trigger('click')
+    const input = () => section().get('textarea')
+    const text = '<em>复盘原文</em>'
+    await input().setValue(text)
+    await section().get('form').trigger('submit')
+    await flushPromises()
+    expect(section().get('[role="alert"]').text()).toContain('网络不可用')
+    expect((input().element as HTMLTextAreaElement).value).toBe(text)
+    note = { text: '其他页面的备注', revision: 1 }
+    await section().get('form').trigger('submit')
+    await flushPromises()
+    expect(section().get('[role="alert"]').text()).toContain(note.text)
+    expect((input().element as HTMLTextAreaElement).value).toBe(text)
+    await section().get('form').trigger('submit')
+    await flushPromises()
+    expect(section().text()).toContain(text)
+    expect(section().find('em').exists()).toBe(false)
+    wrapper.unmount()
+    const refreshed = await page(path)
+    const updated = refreshed.wrapper.get(`[aria-labelledby="pnl-review-${date}"]`)
+    expect(updated.text()).toContain(text)
+    await updated.get('button').trigger('click')
+    await updated.get('textarea').setValue('')
+    await updated.get('form').trigger('submit')
+    await flushPromises()
+    expect(updated.text()).toContain('备注已清空')
+    expect(note).toEqual({ text: '', revision: 3 })
+    refreshed.wrapper.unmount()
+  })
+
   it('历史月份保留最新账户概览，补录明确确认的零净入金', async () => {
     const requests: unknown[] = []
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {

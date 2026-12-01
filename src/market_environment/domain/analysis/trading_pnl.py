@@ -192,3 +192,27 @@ def value_positions(day: date, positions: dict[str, int], prices: dict) -> tuple
             "value": money(amount), "source": estimate["source"], "price_kind": estimate["price_kind"],
         })
     return None if issues else value, details, issues
+
+
+def security_pnl(day: date, previous: date | None, projection: dict, prices: dict, total: str) -> dict[str, str]:
+    values: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    for security, quantity in projection["opening"].items():
+        values[security] -= quantity * prices[previous, security]["close"]
+    for security, quantity in projection["closing"].items():
+        values[security] += quantity * prices[day, security]["close"]
+    for execution in projection["executions"]:
+        gross = Decimal(execution["gross"])
+        fees = sum((Decimal(execution[key]) for key in ("commission", "other_fees")), ZERO)
+        fees += Decimal(execution.get("unallocated_fees", "0"))
+        values[execution["security"]] += (gross if execution["side"] == "sell" else -gross) - fees
+    for action in projection["actions"]:
+        values[action["security"]] += Decimal(action["cash_adjustment"])
+
+    rounded = {security: Decimal(money(value)) for security, value in values.items()}
+    difference = Decimal(total) - sum(rounded.values(), ZERO)
+    if difference:
+        step = CENT if difference > ZERO else -CENT
+        order = sorted(values, key=lambda security: ((rounded[security] - values[security]) * step, security))
+        for security in order[:int(difference / step)]:
+            rounded[security] += step
+    return {security: money(value) for security, value in rounded.items()}

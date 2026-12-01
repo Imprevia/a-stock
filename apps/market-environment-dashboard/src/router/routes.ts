@@ -114,6 +114,16 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('../pages/trading-pnl/TradingPnlImport.vue'),
   },
   {
+    path: '/trading-pnl/trades',
+    name: 'trading-pnl-trades',
+    component: () => import('../pages/trading-pnl/TradingPnlTrades.vue'),
+  },
+  {
+    path: '/trading-pnl/details',
+    name: 'trading-pnl-details',
+    component: () => import('../pages/trading-pnl/TradingPnlDetails.vue'),
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: '/dashboard/01',
   },
