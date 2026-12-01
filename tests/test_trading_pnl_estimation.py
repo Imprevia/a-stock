@@ -35,6 +35,7 @@ class Ledger:
         self.valuations_by_key = {}
         self.closes = {}
         self.action_reasons = {}
+        self.observations = {}
         self.calendar = {
             day: SimpleNamespace(as_of=day, actual_as_of=day, previous_as_of=previous, is_session=True)
             for day, previous in zip((BUY, HOLD, SELL, LATER, OUTSIDE), (OPENING, BUY, HOLD, SELL, LATER), strict=True)
@@ -56,6 +57,9 @@ class Ledger:
 
     def funding(self, opening, through):
         return {}
+
+    def action_observations(self, start, end):
+        return {key: value for key, value in self.observations.items() if start <= key[0] <= end}
 
     def action_issue(self, day, security):
         return self.action_reasons.get((day, security))

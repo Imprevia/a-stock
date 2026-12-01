@@ -11,7 +11,10 @@ from ...domain.models.trading_pnl import EvidenceBatch, Opening, Trade, Valuatio
 
 Row = Mapping[str, Any]
 
+ACTION_ESTIMATE_ISSUE = "action-estimate-pending"
+
 ACTION_RETRY_REASONS = frozenset({
+    ACTION_ESTIMATE_ISSUE, "action-observation-delayed", "action-observation-unavailable",
     "fuyao-actions-rate-limited", "fuyao-actions-unavailable", "fuyao-actions-batch-limit",
     "fallback-actions-unavailable",
 })
@@ -19,6 +22,7 @@ RETRYABLE_PNL_REASONS = ACTION_RETRY_REASONS | {
     "fuyao-calendar-unavailable", "fuyao-history-rate-limited", "fuyao-history-unavailable", "fuyao-batch-limit",
 }
 ACTION_REVIEW_REASONS = frozenset({
+    "action-observation-event", "action-observation-invalid",
     "fuyao-action-coverage-unknown", "fuyao-action-entitlement-unverified", "fuyao-conflicting-action",
     "fuyao-actions-permission", "fuyao-actions-rejected", "fuyao-invalid-actions",
     "fallback-action-coverage-unknown", "fallback-action-entitlement-unverified", "fallback-conflicting-action",
@@ -67,6 +71,20 @@ class PnlCorporateActionSource(Protocol):
     def corporate_actions(self, security: str, start: date, end: date) -> PnlCorporateActions: ...
 
 
+@dataclass(frozen=True)
+class PnlActionObservation:
+    reason: str
+    dump_version: str | None = None
+    dump_checksum: str | None = None
+    disclosure_from: date | None = None
+    disclosure_through: date | None = None
+    disclosure_checksum: str | None = None
+
+
+class PnlActionObservationSource(Protocol):
+    def observe(self, dates: set[tuple[date, str]]) -> Mapping[tuple[date, str], PnlActionObservation]: ...
+
+
 class PnlMarketEvidenceSource(PnlCorporateActionSource, Protocol):
     def trading_days(self) -> tuple[date, ...]: ...
     def closes(self, security: str, start: date, end: date) -> PnlHistory: ...
@@ -105,6 +123,8 @@ class TradingPnlRepository(Protocol):
     def save_action_events(self, actions: PnlCorporateActions) -> None: ...
     def cached_action_window(self, security: str, start: date, end: date) -> bool: ...
     def action_issue(self, day: date, security: str) -> str | None: ...
+    def action_observations(self, start: date, end: date) -> Mapping[tuple[date, str], str]: ...
+    def save_action_observation(self, day: date, security: str, observation: PnlActionObservation) -> bool: ...
     def recent_calculation_issues(self, revision: int, start: date, end: date) -> Sequence[Row]: ...
     def scheduled_calculation_issues(self, day: date) -> Sequence[Row]: ...
     def audit(self, revision: int, data: dict) -> None: ...

@@ -7,7 +7,10 @@ from time import monotonic
 from uuid import uuid4
 
 from ...domain.models.trading_pnl import EvidenceBatch, ValuationEvidence
-from ..ports.trading_pnl import ACTION_REVIEW_REASONS, PnlCorporateActionSource, PnlMarketEvidenceError
+from ..ports.trading_pnl import (
+    ACTION_ESTIMATE_ISSUE, ACTION_REVIEW_REASONS, PnlActionObservation, PnlActionObservationSource, PnlCorporateActionSource,
+    PnlMarketEvidenceError,
+)
 from ..queries.trading_pnl import LocalSessions, day_range
 from .trading_pnl import PnlCommandError, save_evidence
 from .trading_pnl_backfill import HISTORY_PHASE_SECONDS, MAX_VALUATIONS, TradingPnlBackfill, _missing_sessions, _new_sessions
@@ -23,6 +26,10 @@ def _issues(days, extra=()) -> list[dict]:
     missing = {(row["date"], row.get("security"), row["reason"]) for row in extra}
     for row in days:
         for issue in row["issues"]:
+            if issue == ACTION_ESTIMATE_ISSUE:
+                if origin := row.get("action_estimate_date"):
+                    missing.add((row["date"].isoformat(), None, f"action-estimate-dependency:{origin}"))
+                continue
             if row["status"] == "estimated" and issue.startswith("coverage-unconfirmed"):
                 continue
             reason, _, detail = issue.partition(":")
@@ -42,12 +49,14 @@ def _issues(days, extra=()) -> list[dict]:
 
 
 class TradingPnlCalculation:
-    def __init__(self, backfill: TradingPnlBackfill, *, action_fallback: PnlCorporateActionSource | None = None) -> None:
+    def __init__(self, backfill: TradingPnlBackfill, *, action_fallback: PnlCorporateActionSource | None = None,
+                 action_observer: PnlActionObservationSource | None = None) -> None:
         self.backfill = backfill
         self.store = backfill.store
         self.source = backfill.source
         self.queries = backfill.queries
         self.action_fallback = action_fallback
+        self.action_observer = action_observer
 
     def status(self, batch_id: str) -> dict:
         with self.store() as repo:
@@ -122,7 +131,9 @@ class TradingPnlCalculation:
             if scheduled and (opening := state["opening_date"]):
                 for issue in repo.recent_calculation_issues(revision, opening, cutoff):
                     if issue["security"] and issue["reason"] in ACTION_REVIEW_REASONS:
-                        if self.action_fallback is not None and issue["reason"] == "fuyao-action-coverage-unknown":
+                        if (self.action_observer is not None and issue["reason"].startswith("action-observation-")
+                                or (self.action_fallback is not None or self.action_observer is not None)
+                                and issue["reason"] == "fuyao-action-coverage-unknown"):
                             continue
                         reviewed[date.fromisoformat(issue["date"]), issue["security"]] = issue["reason"]
             repo.claim_calculation(batch_id, token, _result("running", start, None, revision))
@@ -230,10 +241,42 @@ class TradingPnlCalculation:
                 revision = save_evidence(repo, EvidenceBatch(valuations=pending), revision, "fuyao-closes")
                 repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
         actions, verified, action_failures = self._fetch_actions(action_dates, cached, scheduled=scheduled)
+        observations = {}
+        if scheduled and self.action_observer is not None:
+            eligible = {(date.fromisoformat(item["date"]), item["security"]) for item in action_failures
+                        if item["reason"] in {"fuyao-action-coverage-unknown", "fallback-action-coverage-unknown"}}
+            received = self.action_observer.observe(eligible)
+            observations = {key: received.get(key, PnlActionObservation("action-observation-unavailable"))
+                            for key in eligible}
+            action_failures = [item for item in action_failures
+                               if (date.fromisoformat(item["date"]), item["security"]) not in observations]
         with self.store(write=True) as repo:
             self._check(repo, batch_id, token, revision)
+            existing = repo.action_observations(evidence_start, end) if (
+                actions or scheduled and self.action_observer is not None
+            ) else {}
+            changed_observations = set()
             for window in actions:
                 repo.save_action_events(window)
+                affected = window.conflicts | {event.date for event in window.events}
+                changed_observations.update(
+                    day for day in affected if existing.get((day, window.security)) == ACTION_ESTIMATE_ISSUE
+                )
+            if scheduled and self.action_observer is not None:
+                for item in action_failures:
+                    key = date.fromisoformat(item["date"]), item["security"]
+                    if key in existing:
+                        observations[key] = PnlActionObservation("action-observation-unavailable")
+                for (day, security), observation in observations.items():
+                    if reason := repo.action_issue(day, security):
+                        observation = PnlActionObservation(reason)
+                    if repo.save_action_observation(day, security, observation):
+                        changed_observations.add(day)
+                    action_failures.append({"date": day.isoformat(), "security": security, "reason": observation.reason})
+            if changed_observations:
+                revision += 1
+                rebuild(repo, min(changed_observations), revision)
+                repo.set_revision(revision)
             confirmations = []
             for value in verified:
                 if reason := repo.action_issue(value.date, value.security):
@@ -243,7 +286,7 @@ class TradingPnlCalculation:
             for offset in range(0, len(confirmations), MAX_VALUATIONS):
                 batch = EvidenceBatch(valuations=confirmations[offset:offset + MAX_VALUATIONS])
                 revision = save_evidence(repo, batch, revision, "verified-action-coverage")
-            if confirmations:
+            if confirmations or changed_observations:
                 repo.claim_calculation(batch_id, token, _result("running", start, end, revision))
             new_prices = self._missing_prices(repo, evidence_start, end, scheduled=scheduled) - missing_prices
         if new_prices:

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import date
 from types import SimpleNamespace
 
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import ProgrammingError
 
-from ....application.ports.trading_pnl import RETRYABLE_PNL_REASONS
+from ....application.ports.trading_pnl import PnlActionObservation, RETRYABLE_PNL_REASONS
 from ....domain.models.trading_pnl import LedgerUnavailable, Opening, Trade, ValuationEvidence
 from .repositories import PostgresTradingSessionRepository
 
@@ -210,6 +211,32 @@ class PostgresTradingPnl:
                         VALUES (:security, :day, CAST(:data AS jsonb))
                         ON CONFLICT (security, ex_date) DO UPDATE SET data=events.data || jsonb_build_object('conflict', TRUE)""",
                         security=actions.security, day=day, data=_json({**metadata, "conflict": True}))
+
+    def save_action_observation(self, day: date, security: str, observation: PnlActionObservation) -> bool:
+        payload = asdict(observation)
+        for key in ("disclosure_from", "disclosure_through"):
+            if payload[key] is not None:
+                payload[key] = payload[key].isoformat()
+        row = self._one("""
+            INSERT INTO trading_pnl_action_observations AS current (as_of, security, data)
+            VALUES (:day, :security, CAST(:data AS jsonb))
+            ON CONFLICT (as_of, security) DO UPDATE SET data=EXCLUDED.data
+            WHERE current.data IS DISTINCT FROM EXCLUDED.data
+            RETURNING as_of
+        """, day=day, security=security, data=_json(payload))
+        return row is not None
+
+    def action_observations(self, start: date, end: date) -> dict[tuple[date, str], str]:
+        rows = self._all("""
+            SELECT observation.as_of, observation.security, observation.data->>'reason' AS reason
+            FROM trading_pnl_action_observations AS observation
+            WHERE observation.as_of BETWEEN :start AND :end
+              AND NOT EXISTS (
+                  SELECT 1 FROM trading_pnl_action_events AS event
+                  WHERE event.ex_date=observation.as_of AND event.security=observation.security
+              )
+        """, start=start, end=end)
+        return {(row["as_of"], row["security"]): row["reason"] for row in rows}
 
     def action_issue(self, day: date, security: str) -> str | None:
         row = self._one("SELECT data FROM trading_pnl_action_events WHERE security=:security AND ex_date=:day",

@@ -150,6 +150,7 @@ def aggregate_executions(trades: list[Trade]) -> tuple[list[Execution], list[str
 
 def project_holdings(
     previous: dict[str, int], executions: list[Execution], actions: dict[str, ValuationEvidence],
+    *, provisional: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, int], Decimal, list[dict], list[str]]:
     positions = previous.copy()
     cash = ZERO
@@ -158,7 +159,8 @@ def project_holdings(
     for security in sorted(previous):
         action = actions.get(security)
         if action is None or not action.actions_confirmed:
-            issues.append(f"missing-actions:{security}")
+            if security not in provisional:
+                issues.append(f"missing-actions:{security}")
             continue
         positions[security] += action.share_delta
         if positions[security] < 0:

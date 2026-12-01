@@ -36,8 +36,9 @@ from ..application.commands.trading_pnl import TradingPnlCommands
 from ..application.commands.trading_pnl_backfill import TradingPnlBackfill
 from ..application.commands.trading_pnl_calculation import TradingPnlCalculation
 from ..application.commands.scheduled_trading_pnl import ScheduledTradingPnl
-from ..application.ports.trading_pnl import PnlCorporateActionSource
+from ..application.ports.trading_pnl import PnlActionObservationSource, PnlCorporateActionSource
 from ..application.queries.trading_pnl import TradingPnlQueries
+from ..infrastructure.providers.trading_pnl_action_observation import TradingPnlActionObserver
 from ..domain.models import DATASET_IDS
 from ..infrastructure.collection import (
     AcquisitionPlanCollector,
@@ -161,6 +162,7 @@ class ContainerAdapters:
     v2_queries: Any | None = None
     trading_pnl_store: Any | None = None
     trading_pnl_action_fallback: PnlCorporateActionSource | None = None
+    trading_pnl_action_observer: PnlActionObservationSource | None = None
     screenshot_recognizer: Any | None = None
 
 
@@ -465,15 +467,18 @@ def build_container(
         return now.date() if now.time() >= settings.settlement_time else now.date() - timedelta(days=1)
 
     pnl_queries = TradingPnlQueries(pnl_store, today, settled_through) if pnl_store else None
-    pnl_backfill = TradingPnlBackfill(
-        pnl_store, pnl_queries, FuyaoPnlMarketEvidence(
-            FuyaoClient(transport_gateway=transport_gateway),
-            FuyaoMarketClient(transport_gateway=transport_gateway),
-        ),
-    ) if pnl_queries else None
-    pnl_calculation = TradingPnlCalculation(
-        pnl_backfill, action_fallback=adapters.trading_pnl_action_fallback,
-    ) if pnl_backfill else None
+    pnl_calculation = None
+    if pnl_queries is not None:
+        pnl_market = FuyaoMarketClient(transport_gateway=transport_gateway)
+        pnl_backfill = TradingPnlBackfill(pnl_store, pnl_queries, FuyaoPnlMarketEvidence(
+            FuyaoClient(transport_gateway=transport_gateway), pnl_market,
+        ))
+        pnl_observer = adapters.trading_pnl_action_observer
+        if pnl_observer is None and pnl_market.configured and settings.pnl_action_estimates_enabled:
+            pnl_observer = TradingPnlActionObserver(pnl_market, transport_gateway, now=lambda: _market_now(clock))
+        pnl_calculation = TradingPnlCalculation(
+            pnl_backfill, action_fallback=adapters.trading_pnl_action_fallback, action_observer=pnl_observer,
+        )
     scheduled_pnl = ScheduledTradingPnl(pnl_calculation, collection_queries) if pnl_calculation else None
     if scheduled_pnl is not None:
         collection_queries = CoordinatorCollectionQueryAdapter(coordinator, scheduled_pnl.status)

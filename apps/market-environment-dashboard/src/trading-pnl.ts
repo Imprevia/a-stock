@@ -7,6 +7,7 @@ export interface DaySummary {
   status: LedgerStatus
   pnl: string | null
   estimated_pnl?: string | null
+  action_estimate_date?: string | null
   issues: string[]
   has_recorded_fills?: boolean
   blocking_coverage_date?: string | null
@@ -143,7 +144,7 @@ export interface SecurityReview {
   note: ReviewNote
 }
 
-export type ReviewDay = Pick<DaySummary, 'date' | 'status' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues'> & {
+export type ReviewDay = Pick<DaySummary, 'date' | 'status' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date'> & {
   securities: SecurityReview[]
 }
 
@@ -256,6 +257,12 @@ export function issueLabel(issue: string): string {
     'fuyao-history-rate-limited': 'Fuyao 日线请求受限，请稍后重试',
     'fuyao-invalid-history': 'Fuyao 日线未通过校验',
     'fuyao-batch-limit': '本轮补齐达到上限，剩余数据可重试',
+    'action-estimate-pending': first ? `${first} 公司行动待核` : '公司行动待核',
+    'action-estimate-dependency': `${first} 的公司行动待核`,
+    'action-observation-delayed': '事件包尚未更新，待盘后重试',
+    'action-observation-unavailable': '公司行动核对来源暂不可用，待盘后重试',
+    'action-observation-invalid': '公司行动核对来源未通过校验',
+    'action-observation-event': '发现可能相关的公司行动，权益待核',
     'fuyao-action-coverage-unknown': 'Fuyao 公司行动覆盖待核验',
     'fuyao-action-entitlement-unverified': '公司行动的实际权益待核验',
     'fuyao-conflicting-action': 'Fuyao 公司行动记录存在冲突',
@@ -272,16 +279,19 @@ export function issueLabel(issue: string): string {
     'fallback-actions-unavailable': '备用公司行动来源暂不可用，待盘后重试',
   } as Record<string, string>)[key]
   if (!label) return issue
-  return first && /^(fuyao|fallback)-.*action/.test(key) ? `${first} ${label}` : label
+  return first && /^(?:(fuyao|fallback)-.*action|action-observation-)/.test(key) ? `${first} ${label}` : label
 }
 
 function actionIssueDetails(issues: string[]): string[] {
-  const detailed = new Set(issues.filter(issue => /^(fuyao|fallback)-.*action/.test(issue)).map(issue => issue.split(':')[1]))
+  const detailed = new Set(issues.filter(issue => /^(?:(fuyao|fallback)-.*action|action-observation-)/.test(issue)).map(issue => issue.split(':')[1]))
   return issues.filter(issue => !issue.startsWith('missing-actions:') || !detailed.has(issue.split(':')[1]))
 }
 
-export function dayIssueLabels(day: Pick<DaySummary, 'date' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues'>): string[] {
-  const issues = actionIssueDetails(day.issues).map(issueLabel)
+export function dayIssueLabels(day: Pick<DaySummary, 'date' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date'>): string[] {
+  const issues = actionIssueDetails(day.issues).filter(issue => issue !== 'action-estimate-pending').map(issueLabel)
+  if (day.action_estimate_date && day.action_estimate_date < day.date) {
+    issues.push(`${day.action_estimate_date} 的公司行动待核`)
+  }
   if (day.blocking_coverage_date && day.blocking_coverage_date < day.date) {
     issues.push(issueLabel(`coverage-blocked:${day.blocking_coverage_date}`))
   }

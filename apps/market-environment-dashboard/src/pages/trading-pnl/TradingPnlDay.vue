@@ -120,7 +120,8 @@ watch(date, () => { day.value = null; editing.value = null; void load() }, { imm
         <h2 class="pnl-total" :class="{ 'pnl-positive': Number(total) > 0, 'pnl-negative': Number(total) < 0 }">
           {{ dayPnlLabel(day) }}
         </h2>
-        <p v-if="day.status === 'estimated'" class="pnl-muted">估算按已入账记录推算，相关交易流水待确认。</p>
+        <p v-if="day.status === 'estimated' && day.action_estimate_date" class="pnl-muted">公司行动待核，本金额为估算，取得证据后自动重算。</p>
+        <p v-if="day.status === 'estimated' && (!day.action_estimate_date || day.blocking_coverage_date)" class="pnl-muted">估算按已入账记录推算，相关交易流水待确认。</p>
         <p v-if="recordedTradeLabel(day)" class="pnl-muted">{{ recordedTradeLabel(day) }}</p>
         <p v-if="day.previous_date" class="pnl-muted">上一交易日 {{ day.previous_date }}</p>
         <ul v-if="dayIssueLabels(day).length" class="pnl-issues">

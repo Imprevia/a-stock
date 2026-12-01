@@ -86,6 +86,7 @@ class MarketEnvironmentSettings:
     sector_enrichment_enabled: bool = False
     crawl_fallback: CrawlFallbackConfig = field(default_factory=CrawlFallbackConfig)
     collection_workers: int = 2
+    pnl_action_estimates_enabled: bool = False
 
     @classmethod
     def from_environment(
@@ -139,6 +140,7 @@ class MarketEnvironmentSettings:
                 "MARKET_ENVIRONMENT_LIMITS_V1_ENABLED",
                 False,
             ),
+            pnl_action_estimates_enabled=_boolean(env, "MARKET_ENVIRONMENT_PNL_ACTION_ESTIMATES_ENABLED", False),
             sector_enrichment_enabled=_boolean(
                 env,
                 "MARKET_ENVIRONMENT_EASTMONEY_SECTOR_ENRICHMENT_ENABLED",

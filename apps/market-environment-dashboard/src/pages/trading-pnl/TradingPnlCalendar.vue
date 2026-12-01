@@ -250,7 +250,7 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
               'pnl-positive': metric.key === 'total_pnl' && Number(account[metric.key].amount) > 0,
               'pnl-negative': metric.key === 'total_pnl' && Number(account[metric.key].amount) < 0,
             }">{{ metric.key === 'total_pnl' ? currency(account[metric.key].amount) : amount(account[metric.key].amount) }}</dd>
-            <dd v-if="account[metric.key].status === 'estimated'" class="pnl-muted">估算 · 流水待确认</dd>
+            <dd v-if="account[metric.key].status === 'estimated'" class="pnl-muted">估算 · {{ account[metric.key].issues.map(issue => issue === 'coverage-unconfirmed' ? '流水待确认' : issueLabel(issue)).join('、') }}</dd>
             <dd v-else-if="account[metric.key].status === 'insufficient'" class="pnl-muted">
               {{ account[metric.key].issues.map(issue => fundingIssues[issue] ?? issueLabel(issue)).join('；') }}
             </dd>
@@ -314,7 +314,8 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
           <span v-if="recordedTradeLabel(day)" class="pnl-day-state">{{ day.has_recorded_fills ? '有成交' : '零笔成交' }}</span>
         </RouterLink>
       </div>
-      <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated')" class="pnl-muted">估算按已入账记录推算。无已入账成交时按零笔成交估算，交易流水待确认。</p>
+      <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated' && (!day.action_estimate_date || day.blocking_coverage_date))" class="pnl-muted">估算按已入账记录推算。无已入账成交时按零笔成交估算，交易流水待确认。</p>
+      <p v-if="data?.month === month && data.days.some(day => day.status === 'estimated' && day.action_estimate_date)" class="pnl-muted">部分估算的公司行动待核，取得证据后自动重算。</p>
       <div v-if="monthRecovery" class="pnl-message">
         <RouterLink class="pnl-back" :to="{ name: 'trading-pnl-day', params: { date: monthRecovery.date }, query: resultQuery }">
           查看 {{ monthRecovery.date }} 持仓缺项

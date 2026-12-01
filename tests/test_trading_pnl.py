@@ -23,7 +23,10 @@ from src.market_environment.application.queries.trading_pnl import LocalSessions
 from src.market_environment.application.commands.trading_pnl import TradingPnlCommands
 from src.market_environment.application.commands.trading_pnl_backfill import TradingPnlBackfill
 from src.market_environment.application.commands.trading_pnl_calculation import TradingPnlCalculation
-from src.market_environment.application.ports.trading_pnl import PnlCorporateAction, PnlCorporateActions, PnlHistory, PnlMarketEvidenceError
+from src.market_environment.application.ports.trading_pnl import (
+    ACTION_ESTIMATE_ISSUE, PnlActionObservation, PnlCorporateAction, PnlCorporateActions, PnlHistory,
+    PnlMarketEvidenceError,
+)
 from src.market_environment.domain.analysis.trading_pnl import aggregate_executions, project_holdings, simulated_commission
 from src.market_environment.domain.models.trading_pnl import EvidenceBatch, Trade, ValuationEvidence
 from src.market_environment.infrastructure.persistence.postgres.trading_pnl import trading_pnl_store
@@ -324,6 +327,7 @@ def ledger_db(request):
                 revisions.append("0012_pnl_recognition")
                 if getattr(request, "param", None) != "before-review-notes":
                     revisions.append("0013_pnl_review_notes")
+            revisions.append("0014_pnl_action_observations")
             for revision in revisions:
                 upgrade_ledger_revision(connection, revision)
                 if revision == "0009_trading_pnl" and getattr(request, "param", False) is True:
@@ -838,6 +842,68 @@ class FixtureMarketEvidence:
         return PnlHistory(tuple(ValuationEvidence(
             date=day, actual_date=day, security=security, close=price, price_kind="original-close", source="Fuyao fixture",
         ) for day, price in self.prices.items() if start <= day <= end))
+
+
+def test_scheduled_action_estimate_replays_three_holdings_without_confirming_actions(ledger_db):
+    following = date(2026, 1, 22)
+    opening, day, later = (item.isoformat() for item in (PREVIOUS, DAY, following))
+    codes = ("000823.SZ", "002579.SZ", "300324.SZ")
+    market = FixtureMarketEvidence([opening, day, later])
+    market.prices.update({DAY: "101", following: "102"})
+    client = ledger_client(ledger_db, source=market, settled=following)
+    post(client, "/opening", {"date": opening, "positions": dict.fromkeys(codes, 100)})
+    seeded = post(client, "/evidence", {
+        "sessions": [session(opening), session(day, opening), session(later, day)],
+        "valuations": [
+            {**valuation(as_of, close), "security": code}
+            for as_of, close in ((opening, "100"), (later, "102")) for code in codes
+        ],
+    })
+    cover(client, day, seeded["revision"], kind="no-trades", end=later)
+    primary = client.app.state.container.commands.trading_pnl_calculation
+    observation = PnlActionObservation(ACTION_ESTIMATE_ISSUE, "20260121", "a" * 64)
+    outage = PnlActionObservation("action-observation-unavailable")
+    returned = observation
+    requested = []
+
+    def observe(keys):
+        requested.append(keys)
+        return dict.fromkeys(keys, returned)
+
+    calculation = TradingPnlCalculation(primary.backfill, action_observer=SimpleNamespace(observe=observe))
+    computed = calculation.run_scheduled(DAY)
+    assert computed["status"] == "partial"
+    assert requested == [{(DAY, code) for code in codes}]
+    daily = get(client, f"/days/{day}")
+    assert (daily["status"], daily["pnl"], daily["estimated_pnl"]) == ("estimated", None, "300.00")
+    assert daily["coverage"] == "no-trades" and not daily["actions"]
+    assert daily["action_estimate_date"] == day
+    month = get(client, "/months/2026-01")
+    assert next(row for row in month["days"] if row["date"] == day)["estimated_pnl"] == "300.00"
+    detail = next(row for row in get(client, "/details?month=2026-01")["days"] if row["date"] == day)
+    assert sum(Decimal(row["pnl"]) for row in detail["securities"]) == Decimal("300.00")
+    assert detail["action_estimate_date"] == day
+    with calculation.store() as repo:
+        assert all(not row.actions_confirmed for row in repo.valuations(DAY, DAY).values())
+
+    assert calculation.run_scheduled(following)["status"] == "partial"
+    daily = get(client, f"/days/{later}")
+    assert daily["status"] == "estimated" and daily["action_estimate_date"] == day
+    assert daily["pnl"] is None and daily["estimated_pnl"] == "300.00"
+    assert get(client, "/months/2026-01")["account_summary"]["total_pnl"]["status"] == "estimated"
+
+    returned = outage
+    calculation.run_scheduled(DAY)
+    daily = get(client, f"/days/{day}")
+    assert daily["status"] == "insufficient" and daily["estimated_pnl"] is None
+    assert len(daily["available_closes"]) == 3
+    assert get(client, f"/days/{later}")["status"] == "insufficient"
+
+    post(client, "/evidence", {"valuations": [{**valuation(day, None), "security": code} for code in codes]})
+    for expected in (day, later):
+        daily = get(client, f"/days/{expected}")
+        assert (daily["status"], daily["pnl"], daily["estimated_pnl"]) == ("ok", "300.00", None)
+        assert daily["coverage"] == "no-trades"
 
 
 def test_scheduled_pnl_saves_candidate_closes_before_actions(ledger_db):

@@ -10,6 +10,7 @@
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
 | [`show-pnl-detail-stock-names`](show-pnl-detail-stock-names.md) | Codex | 本地验收完成，OpenSpec 已归档（5/5） | 2026-12-01 |
+| [`automate-trading-pnl-corporate-actions`](automate-trading-pnl-corporate-actions.md) | Codex | 待核估算已实现，正式结算待来源契约 | 2026-12-01 |
 | [`add-trading-pnl-review-pages`](add-trading-pnl-review-pages.md) | Codex | 本地验收完成，OpenSpec 已归档（8/8） | 2026-12-01 |
 | [`fix-scheduled-trading-pnl-evidence`](fix-scheduled-trading-pnl-evidence.md) | Codex | 生产验收通过，OpenSpec 已归档（9/9） | 2026-11-30 |
 | [`document-agent-trade-entry`](document-agent-trade-entry.md) | Codex | 文档编写和离线验证完成 | 2026-11-30 |
