@@ -9,9 +9,10 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
-| [`fix-pnl-detail-close-coverage`](fix-pnl-detail-close-coverage.md) | Codex | 生产发布已授权，待固定提交（8/10） | 2026-12-02 |
+| [`fix-pnl-detail-close-coverage`](fix-pnl-detail-close-coverage.md) | Codex | 已发布并补齐 87 行，OpenSpec 带警告归档（9/10），待自然盘后验收 | 2026-12-02 |
 | [`show-pnl-detail-stock-names`](show-pnl-detail-stock-names.md) | Codex | 本地验收完成，OpenSpec 已归档（5/5） | 2026-12-01 |
-| [`automate-trading-pnl-corporate-actions`](automate-trading-pnl-corporate-actions.md) | Codex | 待核估算已实现，正式结算待来源契约 | 2026-12-01 |
+| [`automate-trading-pnl-corporate-actions`](automate-trading-pnl-corporate-actions.md) | Codex | 待核估算已上线，正式结算待来源契约 | 2026-12-02 |
+| [`deploy-pnl-review-pages-20261201`](deploy-pnl-review-pages-20261201.md) | Codex | 生产发布、只读验收和采集恢复完成 | 2026-12-01 |
 | [`add-trading-pnl-review-pages`](add-trading-pnl-review-pages.md) | Codex | 本地验收完成，OpenSpec 已归档（8/8） | 2026-12-01 |
 | [`fix-scheduled-trading-pnl-evidence`](fix-scheduled-trading-pnl-evidence.md) | Codex | 生产验收通过，OpenSpec 已归档（9/9） | 2026-11-30 |
 | [`document-agent-trade-entry`](document-agent-trade-entry.md) | Codex | 文档编写和离线验证完成 | 2026-11-30 |

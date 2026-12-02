@@ -2,11 +2,11 @@
 
 ## Stage
 
-本地验收完成，已授权发布及历史补齐，待固定发布提交。
+生产发布及历史补齐完成，待自然盘后验收。
 
 ## Status
 
-OpenSpec 8/10。用户已授权生产发布及历史补齐，并指定与 [公司行动待核估算](automate-trading-pnl-corporate-actions.md) 合并发布；生产数据未变更。
+[OpenSpec 变更](../../../openspec/changes/archive/2026-12-02-fix-pnl-detail-close-coverage/tasks.md)已同步主规格并按用户确认带警告归档（9/10），第 4.2 项自然盘后验收仍待完成。与 [公司行动待核估算](automate-trading-pnl-corporate-actions.md) 一起上线。生产的 87 行历史缺价已全部恢复。
 
 ## Acceptance
 
@@ -24,12 +24,15 @@ OpenSpec 8/10。用户已授权生产发布及历史补齐，并指定与 [公�
 - 前端 Vitest 189 项通过、Vite 构建成功；Chromium 在 390px 和 1440px 验证缺项日期、停牌和真实 0.00%；页面无横向溢出，页面文字最小 14px。
 - 后端隔离汇总初跑 86 项通过、2 项中文 OCR 跳过；3 项旧用例只期待估值取价，更新为同时检查比较行情和不改写估值后逐项复跑通过。新增的取价并发更正用例另行通过。OpenSpec 严格验证、架构检查及 docs-contract full 均通过。
 - 2026-12-02 生产只读预检：Helm revision 187，Dashboard 与 PostgreSQL 各 1/1 Ready，namespace 无 Job 和 CronJob，LAN 和 Tailscale 健康；417 行详情仍有 87 行缺价。工作区文档门禁和 OpenSpec 严格校验通过，候选唯一 schema head 为 `0015_pnl_review_closes`。
+- 按用户要求拆为 `193cf2e` 和 `5769dba`；各自提交门禁通过。停写后数据库备份在隔离 PostgreSQL 恢复并升级至 `0015_pnl_review_closes`，既有交易、投影、估值、备注和市场批次数一致。
+- 已发布 `5769dba` 至 Helm revision 192，回执验收均通过；只读预检在台账 revision 53 精确定位 87 个价格键，9 个月分批补齐。417 行逐行比对：87 行由空值恢复，缺价为零，原有涨跌幅、金额、状态、备注和台账 revision 不变。自动采集已恢复，外部任务下次执行为 2026-12-02 15:30（上海时间）。
+- 停写备份与生产逐表摘要一致：流水、覆盖确认、资金、估值、备注和台账状态未改变，仅新增 87 条独立比较价格。最终 Helm revision 196 使用同一镜像摘要，手工和自动采集均恢复。LAN 与 Tailscale 各读回 417 行，缺价均为零。
 
 ## Remaining Gaps
 
 - 未配置本地主机中文 Tesseract，2 项无关 OCR 用例已跳过；未运行全仓后端和 CI 覆盖率棘轮。
-- 发布脚本要求干净工作树和受审提交 SHA；当前工作区改动尚未提交。生产发布、历史补齐和自然盘后验收尚未执行。
+- 自然盘后批次尚未到达。未额外触发采集。
 
 ## Next Step
 
-固定受审 Git 提交后按 runbook 发布并核对 `0015_pnl_review_closes`，从台账期初之后的首个结算日重建历史缺项清单，再分批补齐、逐行验收并观察自然盘后任务。
+观察 15:30 自然盘后批次并核对最新日期。

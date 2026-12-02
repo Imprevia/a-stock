@@ -978,6 +978,10 @@ active/suspended CronJob 或无法确定状态即停止，不提供 mutation/cle
 
 2026-11-30 17:18（上海时间），`a-stock` 已发布至 Helm revision 178（应用 `5ca6b59`）。有效配置与 revision 172 仅镜像标签不同。首次发布使用了过期基线，复核发现自动采集开关和行情配置偏差后，以完整受审配置重新发布。仅发布应用镜像时，运行前以当前生产有效配置比对候选渲染，发现非镜像差异先修正本次发布基线。11 月 30 日原批次重放完成盈亏计算，复用七个已保存市场任务。[盘后盈亏补齐执行计划](exec-plans/active/fix-scheduled-trading-pnl-evidence.md)
 
+2026-12-01 18:20（上海时间），`a-stock` 已发布至 Helm revision 183（应用 `d31f817`，Alembic `0013_pnl_review_notes`）。LAN 和 Tailscale 的交易记录、盈亏日历详情及只读对账通过。18:29，经用户另行授权，手工、自动采集入口及外部盘后任务恢复，现场为 revision 187，未手工触发采集。[发布执行记录](exec-plans/active/deploy-pnl-review-pages-20261201.md)
+
+2026-12-02（上海时间），`a-stock` 已联合发布逐股收盘价修复与公司行动待核估算（Helm revision 196，应用 `5769dba`，Alembic `0015_pnl_review_closes`）。历史 87 条价格已补齐，LAN 和 Tailscale 各核对 417 行详情无缺价。手工及自动采集均已恢复，待核估算开关已启用；下一次自然盘后任务为 15:30。[发布与补齐记录](exec-plans/active/fix-pnl-detail-close-coverage.md)
+
 同一域名的 HTTPS `443` 由 Tailscale Serve 转发到 `127.0.0.1:80`，再由 NGINX 转发到 `127.0.0.1:3080` 上的 DeepSeek Harness Web UI。1.21 的 `443` 局域网监听也走同一后端。旧的 `8443` 入口仅为历史建议，当前没有监听。1.20 的 `6443` 只供集群本机访问，1.21 的 Helm/kubectl 默认经临时 SSH 回环隧道管理。
 
 #### Tailscale 交易截图导入返回 413
