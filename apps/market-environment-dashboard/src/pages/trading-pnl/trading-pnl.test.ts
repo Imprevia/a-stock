@@ -70,6 +70,26 @@ function button(wrapper: Awaited<ReturnType<typeof page>>['wrapper'], label: str
 }
 
 describe('盈亏日历', () => {
+  it.each([
+    ['awaiting-evidence', '待补算', '今日补算窗口截至 17:00'],
+    ['window-closed', '补算截止', '当日补算窗口已过'],
+  ])('月历与单日明细一致显示无金额的补算状态 %s', async (same_day_retry, label, note) => {
+    const waiting = { ...day, status: 'insufficient', pnl: null, same_day_retry,
+      issues: ['action-observation-delayed:603019.SH'] }
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => response(url.includes('/months/')
+      ? { ...january, days: [waiting] } : waiting)))
+    const { wrapper, router } = await page('/trading-pnl?month=2026-01')
+    const tile = wrapper.get(`[aria-label="${date} ${label}"]`)
+    expect(tile.text()).toContain(label)
+    expect(tile.attributes('title')).toContain(note)
+    expect(tile.text()).not.toContain('¥')
+    await router.push(`/trading-pnl/day/${date}`)
+    await flushPromises()
+    expect(wrapper.get('.pnl-total').text()).toBe(label)
+    expect(wrapper.get('.pnl-issues').text()).toContain(note)
+    expect(wrapper.get('.pnl-issues').text()).toContain('同日事件包尚未更新')
+    wrapper.unmount()
+  })
   it('从所选月份打开跨日流水并分页，切月可重试和返回', async () => {
     let fail = true
     const sample = { ...draft.images[0]!.rows[0]!.fields, id: 9 }

@@ -185,7 +185,7 @@ class FullCollectionCommand:
             submission is None or not submission.submitted_now
         ):
             try:
-                self.submission_service.executor.submit(self.scheduled_pnl.process, claim.binding.run_id)
+                self.submission_service.executor.submit(self.scheduled_pnl.resume, claim.binding.run_id)
             except RuntimeError:
                 # The admitted intent survives executor saturation or shutdown.
                 pass

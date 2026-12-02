@@ -1283,6 +1283,14 @@ class CollectionTaskResponse(BaseModel):
 class ScheduledPnlStatus(BaseModel):
     date: date
     status: Literal["pending", "running", "complete", "partial", "retry", "skipped", "waiting-settlement"]
+    sameDayRetry: Literal["awaiting-evidence", "window-closed"] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_status(self, handler):
+        data = handler(self)
+        if self.sameDayRetry is None:
+            data.pop("sameDayRetry", None)
+        return data
 
 
 class CollectionRunResponse(BaseModel):

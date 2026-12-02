@@ -466,7 +466,8 @@ def build_container(
         now = _market_now(clock)
         return now.date() if now.time() >= settings.settlement_time else now.date() - timedelta(days=1)
 
-    pnl_queries = TradingPnlQueries(pnl_store, today, settled_through) if pnl_store else None
+    pnl_queries = (TradingPnlQueries(pnl_store, today, settled_through, market_now=lambda: _market_now(clock))
+                   if pnl_store else None)
     pnl_calculation = None
     if pnl_queries is not None:
         pnl_market = FuyaoMarketClient(transport_gateway=transport_gateway)

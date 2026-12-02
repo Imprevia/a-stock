@@ -30,9 +30,22 @@ class ScheduledTradingPnl:
             status = result["status"] if result else "pending"
             if status == "running" and not row["active"]:
                 status = "retry"
-            return {"date": day, "status": status}
+            report = {"date": day, "status": status}
+            if status == "partial":
+                daily, = self.calculation.queries.range_summary(
+                    repo, repo.state(), day, day, include_diagnostics=True,
+                )
+                if retry := daily.get("same_day_retry"):
+                    report["sameDayRetry"] = retry
+            return report
+
+    def resume(self, run_id: str) -> None:
+        self._process(run_id, recover_history=False)
 
     def process(self, run_id: str) -> None:
+        self._process(run_id, recover_history=True)
+
+    def _process(self, run_id: str, *, recover_history: bool) -> None:
         try:
             market = self.collection.get_run(run_id)
             if market is None or market.run.status not in MARKET_TERMINAL:
@@ -41,15 +54,15 @@ class ScheduledTradingPnl:
                 day = repo.scheduled_run_date(run_id)
                 if day is None:
                     return
-                recovery = repo.recoverable_scheduled_dates(day)
+                recovery = repo.recoverable_scheduled_dates(day) if recover_history else ()
             for interrupted in recovery:
                 self._calculate(interrupted)
-            self._calculate(day)
+            self._calculate(day, recover_history=recover_history)
         except Exception as exc:
             logger.warning("Scheduled P&L worker failed for run %s (%s)", run_id, type(exc).__name__)
 
-    def _calculate(self, day: date) -> None:
+    def _calculate(self, day: date, *, recover_history: bool = True) -> None:
         try:
-            self.calculation.run_scheduled(day)
+            self.calculation.run_scheduled(day, recover_history=recover_history)
         except Exception as exc:
             logger.warning("Scheduled P&L calculation failed for %s (%s)", day, type(exc).__name__)

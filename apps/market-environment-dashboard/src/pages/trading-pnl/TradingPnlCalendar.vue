@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { CalendarDays, ChevronLeft, ChevronRight, Upload } from 'lucide-vue-next'
-import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, recordedTradeLabel, shanghaiDate, statusText, type DaySummary, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
+import { amount, calculationQuery, currency, dayIssueLabels, dayPnl, dayPnlLabel, errorMessage, issueLabel, LedgerError, ledgerRequest, recordedTradeLabel, shanghaiDate, type DaySummary, type LedgerMonth, type MarketBackfillResult } from '../../trading-pnl'
 import CalculationRange from './CalculationRange.vue'
 import './trading-pnl.css'
 
@@ -310,7 +310,7 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
           <span v-if="day.status === 'estimated'" class="pnl-day-state">估算</span>
           <span v-if="dayPnl(day) !== null" class="pnl-day-amount"
             :class="{ 'pnl-positive': Number(dayPnl(day)) > 0, 'pnl-negative': Number(dayPnl(day)) < 0 }">{{ currency(dayPnl(day)) }}</span>
-          <span v-else-if="day.status !== 'estimated'" class="pnl-day-state">{{ statusText[day.status] }}</span>
+          <span v-else-if="day.status !== 'estimated'" class="pnl-day-state">{{ dayPnlLabel(day) }}</span>
           <span v-if="recordedTradeLabel(day)" class="pnl-day-state">{{ day.has_recorded_fills ? '有成交' : '零笔成交' }}</span>
         </RouterLink>
       </div>

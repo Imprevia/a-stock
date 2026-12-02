@@ -79,15 +79,15 @@ class TradingPnlCalculation:
     def run(self, batch_id: str) -> dict:
         return self._run(batch_id, self.queries.settled_through())
 
-    def run_scheduled(self, day: date) -> dict:
-        return self._run(f"scheduled:{day.isoformat()}", day, scheduled=True)
+    def run_scheduled(self, day: date, *, recover_history: bool = True) -> dict:
+        return self._run(f"scheduled:{day.isoformat()}", day, scheduled=True, recover_history=recover_history)
 
     def _market_version(self, repo, day: date) -> str:
         rows = {row["as_of"]: row["data"] for row in repo.days(day, day)}
         keys = self.queries._valuation_keys(rows, include_unverified=False)
         return sha256(repo.market_price_version(day, keys).encode()).hexdigest()
 
-    def _run(self, batch_id: str, cutoff: date, *, scheduled: bool = False) -> dict:
+    def _run(self, batch_id: str, cutoff: date, *, scheduled: bool = False, recover_history: bool = True) -> dict:
         token = uuid4().hex
         with self.store(write=True) as repo:
             state = repo.state(lock=True)
@@ -109,7 +109,7 @@ class TradingPnlCalculation:
                     projected = repo.days(cutoff, cutoff)
                     if (projected and projected[0]["revision"] <= latest["revision"]
                             and latest.get("market_version") == self._market_version(repo, cutoff)
-                            and not repo.due_review_days(cutoff, 1)
+                            and (not recover_history or not repo.due_review_days(cutoff, 1))
                             and not ReviewCloseBatch.load(repo, self.queries, cutoff, cutoff).eligible(cutoff)):
                         return latest
                 if latest.get("status") == "skipped" and latest.get("revision") == revision:
@@ -141,7 +141,8 @@ class TradingPnlCalculation:
                         reviewed[date.fromisoformat(issue["date"]), issue["security"]] = issue["reason"]
             repo.claim_calculation(batch_id, token, _result("running", start, None, revision))
         try:
-            return self._calculate(batch_id, token, start, cutoff, revision, reviewed, scheduled=scheduled)
+            return self._calculate(batch_id, token, start, cutoff, revision, reviewed, scheduled=scheduled,
+                                   recover_history=recover_history)
         except PnlCommandError as exc:
             if exc.status != 409:
                 raise
@@ -177,7 +178,8 @@ class TradingPnlCalculation:
         return state
 
     def _calculate(self, batch_id: str, token: str, start: date, cutoff: date, revision: int,
-                   reviewed: dict[tuple[date, str], str], *, scheduled: bool = False) -> dict:
+                   reviewed: dict[tuple[date, str], str], *, scheduled: bool,
+                   recover_history: bool) -> dict:
         with self.store() as repo:
             opening = repo.state()["opening_date"]
             evidence_start = replay_start(repo, start)
@@ -186,7 +188,8 @@ class TradingPnlCalculation:
             if retry_from := repo.retryable_evidence_start(evidence_start):
                 evidence_start = max(opening + timedelta(days=1), replay_start(repo, retry_from) or retry_from)
             local = self.backfill._local_calendar(repo, evidence_start, cutoff)
-            historical = (repo.due_review_days(cutoff, HISTORICAL_REVIEW_DAYS + 1) if scheduled else ())
+            historical = (repo.due_review_days(cutoff, HISTORICAL_REVIEW_DAYS + 1)
+                          if scheduled and recover_history else ())
             needs_calendar = [
                 day for day in historical if opening < day < evidence_start
                 and _missing_sessions(self.backfill._local_calendar(repo, day, day), day, day, opening)

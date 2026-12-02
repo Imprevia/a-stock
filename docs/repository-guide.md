@@ -12,6 +12,8 @@
 
 独立补收盘价、公司行动覆盖诊断及盘后补录接续由台账计算命令、证据端口、Fuyao 适配器和 PostgreSQL 仓储协作，缺项在本地查询投影显示。[盘后盈亏补齐执行计划](exec-plans/active/fix-scheduled-trading-pnl-evidence.md)
 
+盈亏同日接续涉及盘后编排、批次状态 DTO、台账只读查询和日历提示。改动同步[同日接续计划](exec-plans/active/fix-same-day-pnl-retry.md)及运行手册。
+
 盈亏日历的应用命令、只读查询、领域计算、PostgreSQL repository、Alembic 和 Vue 独立路由共同遵循 [个人交易盈亏日历规格](product-specs/trading-pnl-calendar.md)。修改台账、截图处理或估值口径时同步架构、运行手册及 `add-trading-pnl-calendar` active plan。
 
 Fuyao 历史行情补齐及流水重新确认见 [补齐执行计划](exec-plans/active/add-fuyao-trading-pnl-backfill.md)。显式补齐命令经应用端口使用共享 Fuyao 客户端，月历、日期明细和持仓投影继续读取本地证据。单股历史行情的响应校验与缺项诊断见[日线修复执行计划](exec-plans/active/fix-trading-pnl-fuyao-history.md)。入账后计算、公司行动和估算流程见[入账后计算执行计划](exec-plans/active/calculate-pnl-after-trade-import.md)。

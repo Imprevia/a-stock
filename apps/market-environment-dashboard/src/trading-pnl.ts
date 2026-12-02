@@ -8,6 +8,7 @@ export interface DaySummary {
   pnl: string | null
   estimated_pnl?: string | null
   action_estimate_date?: string | null
+  same_day_retry?: 'awaiting-evidence' | 'window-closed'
   issues: string[]
   has_recorded_fills?: boolean
   blocking_coverage_date?: string | null
@@ -65,7 +66,11 @@ export function dayPnl(day: DaySummary): string | null {
 
 export function dayPnlLabel(day: DaySummary): string {
   const value = dayPnl(day)
-  if (value == null) return statusText[day.status]
+  if (value == null) {
+    if (day.same_day_retry === 'awaiting-evidence') return '待补算'
+    if (day.same_day_retry === 'window-closed') return '补算截止'
+    return statusText[day.status]
+  }
   return day.status === 'estimated' ? `估算 ${currency(value)}` : currency(value)
 }
 
@@ -152,7 +157,7 @@ export interface SecurityReview {
   note: ReviewNote
 }
 
-export type ReviewDay = Pick<DaySummary, 'date' | 'status' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date'> & {
+export type ReviewDay = Pick<DaySummary, 'date' | 'status' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date' | 'same_day_retry'> & {
   securities: SecurityReview[]
 }
 
@@ -267,8 +272,8 @@ export function issueLabel(issue: string): string {
     'fuyao-batch-limit': '本轮补齐达到上限，剩余数据可重试',
     'action-estimate-pending': first ? `${first} 公司行动待核` : '公司行动待核',
     'action-estimate-dependency': `${first} 的公司行动待核`,
-    'action-observation-delayed': '事件包尚未更新，待盘后重试',
-    'action-observation-unavailable': '公司行动核对来源暂不可用，待盘后重试',
+    'action-observation-delayed': '同日事件包尚未更新',
+    'action-observation-unavailable': '公司行动核对来源暂不可用',
     'action-observation-invalid': '公司行动核对来源未通过校验',
     'action-observation-event': '发现可能相关的公司行动，权益待核',
     'fuyao-action-coverage-unknown': 'Fuyao 公司行动覆盖待核验',
@@ -284,7 +289,7 @@ export function issueLabel(issue: string): string {
     'fallback-action-entitlement-unverified': '备用来源发现公司行动，实际权益待核验',
     'fallback-conflicting-action': '备用来源的公司行动记录存在冲突',
     'fallback-invalid-actions': '备用来源的公司行动证据未通过校验',
-    'fallback-actions-unavailable': '备用公司行动来源暂不可用，待盘后重试',
+    'fallback-actions-unavailable': '备用公司行动来源暂不可用',
   } as Record<string, string>)[key]
   if (!label) return issue
   return first && /^(?:(fuyao|fallback)-.*action|action-observation-)/.test(key) ? `${first} ${label}` : label
@@ -295,8 +300,10 @@ function actionIssueDetails(issues: string[]): string[] {
   return issues.filter(issue => !issue.startsWith('missing-actions:') || !detailed.has(issue.split(':')[1]))
 }
 
-export function dayIssueLabels(day: Pick<DaySummary, 'date' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date'>): string[] {
+export function dayIssueLabels(day: Pick<DaySummary, 'date' | 'issues' | 'blocking_coverage_date' | 'blocking_holdings_date' | 'blocking_holdings_issues' | 'action_estimate_date' | 'same_day_retry'>): string[] {
   const issues = actionIssueDetails(day.issues).filter(issue => issue !== 'action-estimate-pending').map(issueLabel)
+  if (day.same_day_retry === 'awaiting-evidence') issues.unshift('等待证据更新，今日补算窗口截至 17:00（上海时间）')
+  if (day.same_day_retry === 'window-closed') issues.unshift('当日补算窗口已过，仍缺公司行动证据')
   if (day.action_estimate_date && day.action_estimate_date < day.date) {
     issues.push(`${day.action_estimate_date} 的公司行动待核`)
   }

@@ -1298,6 +1298,174 @@ def test_december_three_holdings_require_verified_action_coverage(ledger_db, ver
         assert {row.actions_confirmed for row in evidence.values()} == {verified}
 
 
+def test_late_action_packet_recovers_on_same_day_without_market_recollection(ledger_db):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    from src.market_environment.application.commands import FullCollectionCommand, RecoverableCollectionSubmissionService
+    from src.market_environment.application.commands.scheduled_trading_pnl import ScheduledTradingPnl
+    from src.market_environment.bootstrap.registries import _postgres_repository_bundle
+    from src.market_environment.infrastructure.persistence.postgres.connection import PostgresConnectionFactory
+    from src.market_environment.infrastructure.persistence.postgres.unit_of_work import MarketEnvironmentUnitOfWork
+    from src.market_environment.interfaces.http.dependencies import (
+        get_automation_write_enabled, get_collection_queries, get_full_collection_commands,
+    )
+    from src.market_environment.interfaces.http.routers.collection import router as collection_router
+
+    previous, target = date(2026, 12, 1), date(2026, 12, 2)
+    current = datetime(2026, 12, 2, 15, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    positions = {"000823.SZ": 100, "002579.SZ": 200, "300324.SZ": 300}
+    market = FixtureMarketEvidence([previous.isoformat(), target.isoformat()])
+    market.prices[target] = "101"
+    client = ledger_client(ledger_db, source=market, settled=target, today=target)
+    reads = client.app.state.container.reads.trading_pnl
+    reads.today = lambda: current.date()
+    reads.market_now = lambda: current
+    post(client, "/opening", {"date": previous.isoformat(), "positions": positions})
+    seeded = post(client, "/evidence", {
+        "sessions": [session(previous.isoformat()), session(target.isoformat(), previous.isoformat())],
+        "valuations": [{**valuation(previous.isoformat(), "100"), "security": code} for code in positions],
+    })
+    cover(client, target.isoformat(), seeded["revision"], kind="no-trades")
+
+    action_reason = "fuyao-action-coverage-unknown"
+    observation = PnlActionObservation("action-observation-delayed", "20261201", "a" * 64)
+    observations = []
+    fetching, release = Event(), Event()
+
+    def get_actions():
+        raise PnlMarketEvidenceError(action_reason)
+
+    def observe(keys):
+        if keys:
+            observations.append(set(keys))
+            if observation.reason == ACTION_ESTIMATE_ISSUE:
+                fetching.set()
+                assert release.wait(10)
+        return dict.fromkeys(keys, observation)
+
+    market.before_actions = get_actions
+    base = client.app.state.container.commands.trading_pnl_calculation
+    calculation = TradingPnlCalculation(base.backfill, action_observer=SimpleNamespace(observe=observe))
+    connections = PostgresConnectionFactory(ledger_db)
+
+    def unit_of_work():
+        return MarketEnvironmentUnitOfWork(connections, _postgres_repository_bundle)
+
+    def get_run(run_id):
+        with unit_of_work() as repo:
+            run = repo.collection_runs.get_run(run_id)
+            return SimpleNamespace(run=run, tasks=repo.collection_tasks.list_tasks(run_id)) if run else None
+
+    market_runs = []
+
+    def execute_market(run_id):
+        market_runs.append(run_id)
+        with ledger_db.begin() as db:
+            db.execute(text("""UPDATE collection_tasks
+                SET status='success', source='fixed-market', observations=1, settled=1
+                WHERE run_id=:run"""), {"run": run_id})
+            db.execute(text("UPDATE collection_runs SET status='partial' WHERE run_id=:run"), {"run": run_id})
+
+    def submit(operation, *args):
+        future = Future()
+        future.set_result(operation(*args))
+        return future
+
+    queries = SimpleNamespace(get_run=get_run, collection_status=lambda day: {"datasets": []})
+    commands = SimpleNamespace(prepare_run_submission=lambda run_id, **_: get_run(run_id).tasks,
+                               execute_run=execute_market)
+    scheduled = ScheduledTradingPnl(calculation, queries)
+    queries.pnl_status = scheduled.status
+    submission = RecoverableCollectionSubmissionService(
+        unit_of_work, commands, queries, SimpleNamespace(submit=submit), clock=lambda: current,
+        after_execution=scheduled.process,
+    )
+    full = FullCollectionCommand(unit_of_work, submission, queries, lambda: current, time(15, 10),
+                                 scheduled_pnl=scheduled)
+    client.app.include_router(collection_router)
+    client.app.dependency_overrides.update({
+        get_automation_write_enabled: lambda: True,
+        get_collection_queries: lambda: queries,
+        get_full_collection_commands: lambda: full,
+    })
+
+    def dispatch():
+        response = client.post("/api/market-environment/collection-runs/full",
+                               headers={"Idempotency-Key": "original-fixture-slot"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = dispatch()
+    waiting = {"date": target.isoformat(), "status": "partial", "sameDayRetry": "awaiting-evidence"}
+    assert first["pnlCalculation"] == waiting
+    assert first["status"] == "partial"
+    history_calls = list(market.calls)
+    expected_keys = {(target, code) for code in positions}
+    assert observations == [expected_keys]
+
+    read_statements = []
+
+    def capture(_connection, _cursor, statement, *_args):
+        read_statements.append(statement.split()[0].upper())
+
+    event.listen(ledger_db, "before_cursor_execute", capture)
+    try:
+        assert client.get(first["statusUrl"]).json()["pnlCalculation"] == waiting
+        daily = get(client, f"/days/{target}")
+        assert daily["same_day_retry"] == "awaiting-evidence"
+        assert daily["pnl"] is None and daily["estimated_pnl"] is None
+        current = current.replace(hour=17, minute=0)
+        assert client.get(first["statusUrl"]).json()["pnlCalculation"]["sameDayRetry"] == "window-closed"
+        assert get(client, f"/days/{target}")["same_day_retry"] == "window-closed"
+        current += timedelta(days=1)
+        assert client.get(first["statusUrl"]).json()["pnlCalculation"]["sameDayRetry"] == "window-closed"
+    finally:
+        event.remove(ledger_db, "before_cursor_execute", capture)
+    assert read_statements and set(read_statements) <= {"SELECT", "SET", "SHOW"}
+    assert observations == [expected_keys] and market.calls == history_calls
+
+    current = datetime(2026, 12, 2, 16, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    action_reason = "fuyao-actions-rate-limited"
+    assert dispatch()["pnlCalculation"] == waiting
+    assert observations == [expected_keys]
+    action_reason = "fuyao-action-coverage-unknown"
+    observation = PnlActionObservation("action-observation-event", "20261202", "b" * 64)
+    current = current.replace(minute=30)
+    assert dispatch()["pnlCalculation"] == {"date": target.isoformat(), "status": "partial"}
+    assert get(client, f"/days/{target}")["estimated_pnl"] is None
+
+    observation = PnlActionObservation(ACTION_ESTIMATE_ISSUE, "20261202", "c" * 64)
+    current = current.replace(minute=50)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        replay = pool.submit(dispatch)
+        try:
+            assert fetching.wait(10)
+            assert dispatch()["pnlCalculation"] == {"date": target.isoformat(), "status": "running"}
+        finally:
+            release.set()
+        resumed = replay.result(timeout=10)
+    assert resumed["runId"] == first["runId"]
+    assert resumed["tasks"] == first["tasks"]
+    assert market_runs == [first["runId"]]
+    retries = market.calls[len(history_calls):]
+    assert len(retries) == 9
+    assert set(retries) == {("actions", code, target.isoformat(), target.isoformat()) for code in positions}
+    assert observations == [expected_keys] * 3
+    assert "sameDayRetry" not in resumed["pnlCalculation"]
+    daily = get(client, f"/days/{target}")
+    tile = next(row for row in get(client, "/months/2026-12")["days"] if row["date"] == target.isoformat())
+    detail, = get(client, "/details?month=2026-12")["days"]
+    assert daily["status"] == tile["status"] == detail["status"] == "estimated"
+    assert daily["estimated_pnl"] == tile["estimated_pnl"] == "600.00"
+    assert daily["pnl"] is None and daily["coverage"] == "no-trades"
+    assert {row["security"]: Decimal(row["pnl"]) for row in detail["securities"]} == positions
+
+    with calculation.store() as repo:
+        evidence = repo.valuations(target, target)
+        assert set(evidence) == {(target, code) for code in positions}
+        assert not any(row.actions_confirmed for row in evidence.values())
+
+
 def test_cross_month_holdings_gap_keeps_trades_and_funding_readable(ledger_db):
     dates = ["2026-03-26", "2026-03-27", "2026-03-30", "2026-04-01"]
     opening, bought, blocked, target = dates

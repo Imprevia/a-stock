@@ -5,7 +5,7 @@ from __future__ import annotations
 from calendar import monthrange
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from functools import cache
 from typing import Mapping
@@ -19,6 +19,8 @@ from ..ports.trading_pnl import (
 
 
 ACTION_DIAGNOSTICS = ACTION_REVIEW_REASONS | ACTION_RETRY_REASONS
+SAME_DAY_ACTION_RETRY_REASONS = ACTION_RETRY_REASONS - {ACTION_ESTIMATE_ISSUE}
+SAME_DAY_RETRY_CUTOFF = time(17)
 
 
 class LocalSessions:
@@ -107,10 +109,38 @@ def _review_name_labels(rows: Iterable[Row]) -> dict[tuple[date, str], set[str]]
 
 class TradingPnlQueries:
     def __init__(self, store: TradingPnlStore, today: Callable[[], date],
-                 settled_through: Callable[[], date] | None = None) -> None:
+                 settled_through: Callable[[], date] | None = None, *,
+                 market_now: Callable[[], datetime] | None = None) -> None:
         self.store = store
         self.today = today
         self.settled_through = settled_through or today
+        self.market_now = market_now
+
+    def _same_day_retry(self, repo: TradingPnlRepository, daily: dict) -> dict:
+        if self.market_now is None or daily["status"] != "insufficient":
+            return {}
+        day = daily["date"]
+        current = self.market_now()
+        if day > current.date():
+            return {}
+        issues = {tuple(issue.split(":", 1)) for issue in daily["issues"]}
+        unresolved = {item[1] for item in issues if len(item) == 2 and item[0] == "missing-actions"}
+        if not unresolved:
+            return {}
+        run = repo.calculation(f"scheduled:{day.isoformat()}")
+        result = run["result"] if run else None
+        if not result or result["status"] != "partial":
+            return {}
+        reasons = {
+            (item["reason"], item.get("security")) for item in result["missing"]
+            if item["date"] == day.isoformat()
+        } | {item for item in issues if len(item) == 2}
+        blocked = {security for reason, security in reasons if reason in ACTION_REVIEW_REASONS}
+        retryable = {security for reason, security in reasons if reason in SAME_DAY_ACTION_RETRY_REASONS}
+        if not (unresolved & retryable) - blocked:
+            return {}
+        return {"same_day_retry": "awaiting-evidence"
+                if day == current.date() and current.time() < SAME_DAY_RETRY_CUTOFF else "window-closed"}
 
     def trades(self, start: date, end: date, before: tuple[date, int] | None, limit: int) -> dict:
         with self.store() as repo:
@@ -187,6 +217,7 @@ class TradingPnlQueries:
                     "action_estimate_date": daily["action_estimate_date"],
                     "blocking_holdings_date": daily["blocking_holdings_date"],
                     "blocking_holdings_issues": daily["blocking_holdings_issues"], "securities": entries,
+                    **self._same_day_retry(repo, daily),
                 })
             return {"days": result}
 
@@ -400,7 +431,10 @@ class TradingPnlQueries:
         days = []
         for day in day_range(start, end):
             result = self._value(day, state, calendar, rows.get(day), prices, estimate_range, action_issue)
-            days.append({key: result[key] for key in keys})
+            summary = {key: result[key] for key in keys}
+            if include_diagnostics:
+                summary.update(self._same_day_retry(repo, result))
+            days.append(summary)
         return days
 
     def day(self, day: date, after: int = 0, limit: int = 50) -> dict:
@@ -431,7 +465,8 @@ class TradingPnlQueries:
             ]
             result["next_after"] = records[limit - 1]["id"] if len(records) > limit else None
             result["has_recorded_fills"] = day in repo.filled_trade_dates(day, day)
-            return {**result, "revision": state["revision"], "coverage": repo.coverage(day, day).get(day)}
+            return {**result, **self._same_day_retry(repo, result),
+                    "revision": state["revision"], "coverage": repo.coverage(day, day).get(day)}
 
     def _value(self, day, state, calendar, row, prices, estimate_range=(None, None), action_issue=None) -> dict:
         result = {"date": day, "status": "insufficient", "pnl": None, "estimated_pnl": None,
