@@ -355,17 +355,18 @@ def fake_screenshot(blob: bytes) -> Screenshot:
     return Screenshot(image_digest(blob), b"preview", "image/jpeg", rows, ["2026年01月2笔"])
 
 
-def ledger_client(engine, recognizer=fake_screenshot, source=None, settled=date(2026, 11, 27), *, legacy=None):
+def ledger_client(engine, recognizer=fake_screenshot, source=None, settled=date(2026, 11, 27), *, legacy=None,
+                  today=date(2026, 11, 28)):
     app = FastAPI()
     app.include_router(router)
     store = trading_pnl_store(engine)
-    today = lambda: date(2026, 11, 28)
-    queries = TradingPnlQueries(store, today, lambda: settled)
+    clock = lambda: today
+    queries = TradingPnlQueries(store, clock, lambda: settled)
     backfill_service = TradingPnlBackfill(store, queries, source) if source else None
     app.state.container = SimpleNamespace(
         reads=SimpleNamespace(trading_pnl=queries),
         commands=SimpleNamespace(
-            trading_pnl=TradingPnlCommands(store, today, recognizer, image_digest, recognize_legacy=legacy),
+            trading_pnl=TradingPnlCommands(store, clock, recognizer, image_digest, recognize_legacy=legacy),
             trading_pnl_backfill=backfill_service,
             trading_pnl_calculation=TradingPnlCalculation(backfill_service) if backfill_service else None,
         ),
@@ -1209,6 +1210,92 @@ def test_scheduled_pnl_requires_verified_fallback_coverage(ledger_db, coverage, 
                                       "cash_adjustment": "0.00", "source": "verified source fixture"}]
         assert calculation.run_scheduled(DAY) == result
         assert fallback_calls == [(CODE, DAY, DAY)]
+
+
+@pytest.mark.parametrize(("verified", "observed", "covered", "expected"), [
+    (True, False, True, "ok"),
+    (True, False, False, "estimated"),
+    (False, True, True, "estimated"),
+    (False, False, True, "insufficient"),
+])
+def test_december_three_holdings_require_verified_action_coverage(ledger_db, verified, observed, covered, expected):
+    previous, target = date(2026, 11, 30), date(2026, 12, 1)
+    previous_day, day = previous.isoformat(), target.isoformat()
+    positions = {"000823.SZ": 100, "002579.SZ": 200, "300324.SZ": 300}
+    market = FixtureMarketEvidence([previous_day, day])
+    market.prices[target] = "101"
+    client = ledger_client(ledger_db, source=market, settled=target, today=target)
+    post(client, "/opening", {"date": previous_day, "positions": positions})
+    seeded = post(client, "/evidence", {
+        "sessions": [session(previous_day), session(day, previous_day)],
+        "valuations": [{**valuation(previous_day, "100"), "security": code} for code in positions],
+    })
+    if covered:
+        cover(client, day, seeded["revision"], kind="no-trades")
+
+    def unknown_primary():
+        raise PnlMarketEvidenceError("fuyao-action-coverage-unknown")
+
+    market.before_actions = unknown_primary
+    fallback_calls = []
+
+    def fallback(code, start, end):
+        fallback_calls.append((code, start, end))
+        return PnlCorporateActions(
+            code, start, end, "固定备用覆盖样本", (),
+            verified_no_event=frozenset({target}) if verified else frozenset(),
+        )
+
+    observer = SimpleNamespace(observe=lambda keys: dict.fromkeys(
+        keys, PnlActionObservation(ACTION_ESTIMATE_ISSUE, "20261201", "a" * 64)
+    )) if observed else None
+    base = client.app.state.container.commands.trading_pnl_calculation
+    calculation = TradingPnlCalculation(
+        base.backfill, action_fallback=SimpleNamespace(corporate_actions=fallback), action_observer=observer,
+    )
+    result = calculation.run_scheduled(target)
+    assert result["status"] == ("complete" if verified else "partial")
+    assert set(fallback_calls) == {(code, target, target) for code in positions}
+    if verified:
+        assert calculation.run_scheduled(target) == result
+        assert len(fallback_calls) == 3
+
+    market_calls = list(market.calls)
+    read_statements = []
+
+    def capture(_connection, _cursor, statement, *_args):
+        read_statements.append(statement.split()[0].upper())
+
+    event.listen(ledger_db, "before_cursor_execute", capture)
+    try:
+        daily = get(client, f"/days/{day}")
+        monthly = get(client, "/months/2026-12")
+        detail, = get(client, "/details?month=2026-12")["days"]
+    finally:
+        event.remove(ledger_db, "before_cursor_execute", capture)
+    assert read_statements and set(read_statements) <= {"SELECT", "SET", "SHOW"}
+    assert market.calls == market_calls and len(fallback_calls) == 3
+    tile = next(row for row in monthly["days"] if row["date"] == day)
+    assert daily["status"] == tile["status"] == detail["status"] == expected
+    assert daily["coverage"] == ("no-trades" if covered else None)
+    assert daily["pnl"] == tile["pnl"] == ("600.00" if expected == "ok" else None)
+    assert daily["estimated_pnl"] == tile["estimated_pnl"] == ("600.00" if expected == "estimated" else None)
+    assert bool(daily["actions"]) is verified
+    assert daily["action_estimate_date"] == (day if observed else None)
+    rows = {row["security"]: row for row in detail["securities"]}
+    assert set(rows) == set(positions)
+    assert {row["change_pct"] for row in rows.values()} == {"1.00"}
+    assert {row["security"]: row["close"] for row in daily["closing"] + daily["available_closes"]} == dict.fromkeys(positions, "101")
+    if expected == "insufficient":
+        assert all(row["pnl"] is None for row in rows.values())
+        assert {f"fallback-action-coverage-unknown:{code}" for code in positions} <= set(daily["issues"])
+    else:
+        assert {code: Decimal(row["pnl"]) for code, row in rows.items()} == positions
+
+    with calculation.store() as repo:
+        evidence = repo.valuations(target, target)
+        assert set(evidence) == {(target, code) for code in positions}
+        assert {row.actions_confirmed for row in evidence.values()} == {verified}
 
 
 def test_cross_month_holdings_gap_keeps_trades_and_funding_readable(ledger_db):
