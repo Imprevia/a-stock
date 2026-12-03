@@ -557,6 +557,7 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
         first: None, second: None, sold: "成分卖出股", bought: "流水买入股",
     }
     assert [rows[code]["pnl"] for code in (first, second, sold, bought)] == ["0.01", "0.00", "-5.00", "-15.00"]
+    assert all(row["historical_name_date"] is None for row in rows.values())
     assert rows[bought]["change_pct"] == "5.00" and rows[sold]["change_pct"] == "-10.00"
 
     rows = {row["security"]: row for row in days[tuesday]["securities"]}
@@ -566,7 +567,8 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
                                              "reason": "suspended-no-close", "retry_on": None}]
     assert rows[second]["has_action"] and rows[second]["pnl"] == "1.00"
     assert rows[bought]["change_pct"] == "0.00" and rows[bought]["pnl"] == "0.00"
-    assert rows[bought]["name"] is None
+    assert rows[bought]["name"] == "流水买入股"
+    assert rows[bought]["historical_name_date"] == monday
     assert "603019.SZ" not in rows
     assert all(row["pnl"] is None for row in days[wednesday]["securities"])
     assert superseded in {row["security"] for row in days[wednesday]["securities"]}
@@ -579,6 +581,109 @@ def test_monthly_security_pnl_uses_exact_prices_and_reconciles_to_calendar(ledge
         assert sum(Decimal(row["pnl"]) for row in days[as_of]["securities"]) == Decimal(expected)
         day = get(client, f"/days/{as_of}")
         assert day["status"] == days[as_of]["status"] and expected == (day["pnl"] or day["estimated_pnl"])
+
+
+def test_detail_names_use_most_recent_valid_trade_before_each_day(ledger_db):
+    opening, first, draft_day, last_month = "2026-02-24", "2026-02-25", "2026-02-26", "2026-02-27"
+    monday, rename, wednesday, thursday, future = "2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06"
+    history_conflict, same_day_conflict, missing, board = "000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"
+    held = (history_conflict, same_day_conflict, missing, board)
+
+    def recognize(blob):
+        pending = trade(date=draft_day, security=missing, name="草稿简称")
+        return Screenshot(image_digest(blob), b"preview", "image/jpeg", [{"fields": pending.model_dump(mode="json")}], [])
+
+    client = ledger_client(ledger_db, recognize, settled=date.fromisoformat(thursday))
+    post(client, "/opening", {"date": opening, "positions": dict.fromkeys(held, 1)})
+    draft = upload(client, b"pending-name")
+    digest = draft["images"][0]["digest"]
+    with trading_pnl_store(ledger_db)(write=True) as repo:
+        revision = repo.state()["revision"]
+        repo.put_trade(trade(date=first, name="旧简称", price="10", amount="1000"), digest, 1, None, revision)
+        names = [
+            (first, CODE, "  旧简称  "),
+            (last_month, CODE, " \t "),
+            (last_month, CODE, CODE.lower()),
+            (last_month, CODE, CODE[:6]),
+            (rename, CODE, "新简称"),
+            (future, CODE, "未来改名"),
+            (first, history_conflict, "更早的历史简称"),
+            (last_month, history_conflict, "历史冲突甲"),
+            (last_month, history_conflict, "历史冲突乙"),
+            (first, same_day_conflict, "旧流水简称"),
+            (monday, same_day_conflict, "当日冲突甲"),
+            (monday, same_day_conflict, "当日冲突乙"),
+            (future, missing, "未来流水简称"),
+            (last_month, "000003.SH", "不同交易所简称"),
+            (first, board, "历史流水简称"),
+            (monday, board, "当日流水简称"),
+        ]
+        for number, (day, code, name) in enumerate(names, start=2):
+            canceled = trade(date=day, security=code, status="canceled", filled_quantity=0, price=None, amount=None)
+            repo.put_trade(canceled.model_copy(update={"name": name}), digest, number, None, revision)
+
+    listing = [opening, first, draft_day, last_month, monday, rename, wednesday, thursday, future]
+    evidence = post(client, "/evidence", {
+        "sessions": [session(day, listing[index - 1] if index else None) for index, day in enumerate(listing)],
+        "valuations": [{**valuation(day, "10"), "security": code}
+                       for day in listing[:-1] for code in (*held, CODE)],
+    })
+    post(client, "/coverage", {"start": first, "end": thursday, "kind": "complete", "revision": evidence["revision"]})
+    seed_security_names(ledger_db, [
+        name_evidence(date.fromisoformat(last_month), missing, "跨日板块简称"),
+        name_evidence(date.fromisoformat(monday), board, "当日板块简称"),
+        name_evidence(date.fromisoformat(rename), board, "成分冲突甲"),
+        name_evidence(date.fromisoformat(rename), board, "成分冲突乙"),
+    ])
+
+    path = "/details?month=2026-03"
+    note_response = client.put(f"/api/trading-pnl/details/{monday}/{CODE}/note",
+                               json={"text": "跨月持仓备注", "revision": 0})
+    assert note_response.status_code == 200, note_response.text
+    statements = []
+
+    def capture(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    def read_details(expected_history_queries):
+        statements.clear()
+        event.listen(ledger_db, "before_cursor_execute", capture)
+        try:
+            result = get(client, path)["days"]
+        finally:
+            event.remove(ledger_db, "before_cursor_execute", capture)
+        assert {statement.split()[0] for statement in statements} <= {"SELECT", "SET", "SHOW"}
+        assert sum("wanted.before_date" in statement for statement in statements) == expected_history_queries
+        return {day["date"]: {row["security"]: row for row in day["securities"]} for day in result}
+
+    days = read_details(expected_history_queries=1)
+
+    def label(day, code):
+        row = days[day][code]
+        return row["name"], row["historical_name_date"]
+
+    assert label(monday, CODE) == ("旧简称", first)
+    assert label(rename, CODE) == ("新简称", None)
+    assert label(wednesday, CODE) == label(thursday, CODE) == ("新简称", rename)
+    assert label(monday, board) == ("当日板块简称", None)
+    assert label(rename, board) == (None, None)
+    assert label(monday, history_conflict) == (None, None)
+    assert label(monday, same_day_conflict) == (None, None)
+    assert all(label(day, missing) == (None, None) for day in days)
+    assert future not in days
+    assert days[monday][CODE]["note"] == note_response.json()
+    assert days[monday][CODE]["change_pct"] == "0.00"
+
+    # With same-day evidence available throughout, names change without a history read.
+    seed_security_names(ledger_db, [name_evidence(date.fromisoformat(day), code, "补充的当日成分简称")
+                                    for day, rows in days.items() for code in rows])
+    same_day = read_details(expected_history_queries=0)
+    assert same_day[thursday][CODE]["name"] == "补充的当日成分简称"
+    assert same_day[thursday][CODE]["historical_name_date"] is None
+    for day, rows in days.items():
+        for code, row in rows.items():
+            for field in ("pnl", "change_pct", "note"):
+                assert row[field] == same_day[day][code][field]
 
 
 @pytest.mark.parametrize("ledger_db", ["before-review-notes"], indirect=True)

@@ -150,6 +150,7 @@ export interface ReviewChangeIssue {
 export interface SecurityReview {
   security: string
   name: string | null
+  historical_name_date?: string | null
   pnl: string | null
   change_pct: string | null
   change_issues?: ReviewChangeIssue[]

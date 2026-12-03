@@ -148,7 +148,10 @@ describe('盈亏日历', () => {
         return response(note)
       }
       return response({ days: [
-        { date: '2026-01-23', status: 'insufficient', issues: ['calendar-missing'], securities: [] },
+        { date: '2026-01-23', status: 'insufficient', issues: ['calendar-missing'], securities: [
+          { ...row, name: '历史测试股票', historical_name_date: date, note: { text: '', revision: 0 } },
+          { ...row, security: '000001.SZ', name: '同日测试股票', historical_name_date: null, note: { text: '', revision: 0 } },
+        ] },
         { date: '2026-01-22', status: 'estimated', issues: ['coverage-unconfirmed'], securities: [
           { ...row, name: null, change_pct: null, pnl: '-15.00', note: { text: '', revision: 0 },
             change_issues: [
@@ -174,6 +177,8 @@ describe('盈亏日历', () => {
     expect(section().findAll('.pnl-review-security > *').map(item => item.text())).toEqual(['603019.SH', '测试股票'])
     expect(wrapper.findAll('[aria-labelledby="pnl-review-2026-01-22"] .pnl-review-security > *')
       .map(item => item.text())).toEqual(['603019.SH'])
+    expect(wrapper.findAll('[aria-labelledby="pnl-review-2026-01-23"] .pnl-review-security > *')
+      .map(item => item.text())).toEqual(['603019.SH', '历史测试股票（历史简称）', '000001.SZ', '同日测试股票'])
     await section().get('button').trigger('click')
     const input = () => section().get('textarea')
     const text = '<em>复盘原文</em>'

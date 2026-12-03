@@ -9,6 +9,7 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`fix-pnl-detail-missing-stock-names`](fix-pnl-detail-missing-stock-names.md) | Codex | 本地验收完成，OpenSpec 已归档（6/6） | 2026-12-03 |
 | [`fix-same-day-pnl-retry`](fix-same-day-pnl-retry.md) | Codex | 当日已补算，接续已上线，待自然盘后验收 | 2026-12-02 |
 | [`fix-pnl-detail-close-coverage`](fix-pnl-detail-close-coverage.md) | Codex | 已发布并补齐 87 行，OpenSpec 带警告归档（9/10），待自然盘后验收 | 2026-12-02 |
 | [`show-pnl-detail-stock-names`](show-pnl-detail-stock-names.md) | Codex | 本地验收完成，OpenSpec 已归档（5/5） | 2026-12-01 |

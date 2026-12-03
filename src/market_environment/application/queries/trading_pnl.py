@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from calendar import monthrange
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -107,6 +108,26 @@ def _review_name_labels(rows: Iterable[Row]) -> dict[tuple[date, str], set[str]]
     return names
 
 
+def _review_historical_names(
+    rows: Iterable[Row], keys: set[tuple[date, str]],
+) -> dict[tuple[date, str], tuple[date, str]]:
+    labels = _review_name_labels(rows)
+    dates_by_security: dict[str, list[date]] = {}
+    for as_of, security in sorted(labels):
+        dates_by_security.setdefault(security, []).append(as_of)
+
+    names = {}
+    for as_of, security in keys:
+        history = dates_by_security.get(security, [])
+        previous = bisect_left(history, as_of)
+        if previous:
+            name_date = history[previous - 1]
+            candidates = labels[name_date, security]
+            if len(candidates) == 1:
+                names[as_of, security] = (name_date, next(iter(candidates)))
+    return names
+
+
 class TradingPnlQueries:
     def __init__(self, store: TradingPnlStore, today: Callable[[], date],
                  settled_through: Callable[[], date] | None = None, *,
@@ -183,6 +204,12 @@ class TradingPnlQueries:
             missing_name_keys = name_keys - names.keys()
             if missing_name_keys:
                 names.update(_review_name_labels(repo.trade_security_names(missing_name_keys)))
+                missing_name_keys -= names.keys()
+            historical_names = {}
+            if missing_name_keys:
+                historical_names = _review_historical_names(
+                    repo.historical_trade_security_names(missing_name_keys), missing_name_keys,
+                )
             result = []
             for day, securities in reversed(candidates.items()):
                 daily = self._value(day, state, calendar, rows.get(day), prices, estimate_range, action_issue)
@@ -206,8 +233,10 @@ class TradingPnlQueries:
                         ]
                     action = actions.get((day, security))
                     labels = names.get((day, security), set())
+                    historical_date, historical_name = historical_names.get((day, security), (None, None))
                     entries.append({
-                        "security": security, "name": next(iter(labels)) if len(labels) == 1 else None,
+                        "security": security, "name": next(iter(labels)) if len(labels) == 1 else historical_name,
+                        "historical_name_date": historical_date,
                         "pnl": amounts.get(security), "change_pct": change, "change_issues": change_issues,
                         "has_action": bool(action and action.actions_confirmed and (action.share_delta or action.cash_adjustment)),
                         "note": review_note(notes.get((day, security))),

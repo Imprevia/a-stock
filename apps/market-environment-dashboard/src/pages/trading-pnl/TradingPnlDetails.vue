@@ -70,7 +70,9 @@ watch(month, () => void load(), { immediate: true })
         <li v-for="row in day.securities" :key="row.security" class="pnl-review-row">
           <div class="pnl-review-security">
             <strong>{{ row.security }}</strong>
-            <p v-if="row.name" class="pnl-muted">{{ row.name }}</p>
+            <p v-if="row.name" class="pnl-muted">
+              {{ row.name }}<span v-if="row.historical_name_date">（历史简称）</span>
+            </p>
           </div>
           <div>
             <p class="pnl-muted">收盘涨跌幅</p>
