@@ -619,6 +619,8 @@ K=10 个题材时约 40—70 次/日：概念目录 1（可缓存数周）、概
 - 阶段 2.5 数据实测：2026-01-20 单日异动解读 773 条、关键词 1264 个，事件/题材/语境三类混杂，验证了“不能统一打分为个股利空”的分层设计；`stock-timeline-list` 在 2026-11-13 返回 `FUYAO_5003`，因此 v1 只做探测式降级，不把不可用当“无新闻”。
 - 归档后缺陷修复（2026-11-19）：2026-11-18 首次运行输出 `noCoreTheme=true` 且全部题材 `sharedTokens=[]`。定位为跨概念属性词检测把「概念自身名称 token」也屏蔽了——`算力租赁` 同时出现在 算力租赁/东数西算/数据中心/华为昇腾 等多个概念的涨停成员原因里，命中 `concept_threshold=4`，于是该题材自己的定义 token 被当成属性词剔除，产生假空结果。修复：`build_theme` 以 `{name} ∪ split_reason(name)` 作为 `own_tokens`，从 `attribute_tokens` 中豁免后再统计共享 token。修复后 2026-11-18 的 算力租赁 恢复 `sharedTokens=[(算力租赁, 9)]`、`lift 10.2041`、`tier=diffuse`、`reportId 5a9cc1e9ad4a1ece`；2026-11-13 的 `reportId` 仍为 `4662180ce0dbceb4`，逐字节不变。新增回归用例 `test_concept_name_token_is_never_treated_as_attribute`，STEP 2 测试 32 passed、STEP 1+2 合并 122 passed。
 
+- 2026-12-07 盘中研究（基准交易日 2026-12-04，候选取自 2026-12-07 10:45 的双榜交接）：STEP 1 `reportId=7b31aa51bc249fd5`、`status=ok`、报告校验 `PASS`。STEP 2 `reportId=201a9bfd814db788`、`status=degraded`、`noCoreTheme=false`、报告校验 `PASS`。降级来自历史概念快照缺失及涨停池与统计口径差异。次日条件待 2026-12-07 收盘数据核对。
+
 ## Remaining Gaps（剩余缺口）
 
 - 一年回放是**采样**（17/242 天）而非全量；`memberSampleLimit=5` 会放大宽度指标噪声，不能用于阈值校准。
