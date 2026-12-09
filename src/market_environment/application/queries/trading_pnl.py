@@ -298,6 +298,7 @@ class TradingPnlQueries:
         if opening is None or opening > cutoff:
             missing = self._account_metric(None, ["opening-required"])
             return {"as_of": None, "latest_verified": False, "opening_cash": None, "net_funding": None,
+                    "effective_net_funding": None, "net_funding_confirmed_as_of": None,
                     "total_assets": missing, "market_value": missing, "total_pnl": missing}
 
         calendar = LocalSessions(repo.sessions(opening, cutoff + timedelta(days=32)))
@@ -335,12 +336,18 @@ class TradingPnlQueries:
         funding = repo.funding(opening, target)
         opening_cash = funding.get(opening)
         net_funding = ZERO if target == opening else funding.get(target)
+        funding_date = None
+        effective_net_funding = ZERO
+        if target > opening:
+            if net_funding is not None:
+                funding_date, effective_net_funding = target, net_funding
+            elif (previous_funding := repo.latest_net_funding(opening, target)) is not None:
+                funding_date, effective_net_funding = previous_funding
         asset_issues = [*holding_issues, *flow_issues]
         if opening_cash is None:
             asset_issues.append("opening-cash-missing")
-        if net_funding is None:
-            asset_issues.append("net-funding-missing")
-        assets = None if asset_issues or market_value is None else market_value + cash_change + opening_cash + net_funding
+        assets = (None if asset_issues or market_value is None or opening_cash is None
+                  else market_value + cash_change + opening_cash + effective_net_funding)
         pnl_issues = [*holding_issues, *flow_issues, *initial_issues]
         pnl = None if pnl_issues or market_value is None or initial is None else market_value - initial + cash_change
         action_issue = self._action_issue_lookup(repo)
@@ -367,6 +374,8 @@ class TradingPnlQueries:
             "as_of": target, "latest_verified": latest_verified,
             "opening_cash": money(opening_cash) if opening_cash is not None else None,
             "net_funding": money(net_funding) if net_funding is not None else None,
+            "effective_net_funding": money(effective_net_funding),
+            "net_funding_confirmed_as_of": funding_date,
             "total_assets": self._account_metric(assets, asset_issues, estimate_issues),
             "market_value": self._account_metric(market_value, holding_issues, estimate_issues),
             "total_pnl": self._account_metric(pnl, pnl_issues, estimate_issues),

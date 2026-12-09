@@ -21,6 +21,30 @@ const data = ref<LedgerMonth | null>(null)
 const openingCash = ref('')
 const netFunding = ref('')
 const account = computed(() => data.value?.account_summary)
+const fundingDate = computed(() => {
+  const asOf = account.value?.as_of
+  const opening = data.value?.opening_date
+  return asOf && opening && asOf > opening ? asOf : null
+})
+const appliedFunding = computed(() => account.value?.effective_net_funding ?? account.value?.net_funding)
+const fundingSource = computed(() => {
+  const summary = account.value
+  if (!fundingDate.value || !summary || summary.effective_net_funding == null) return ''
+  const confirmed = summary.net_funding_confirmed_as_of
+  if (!confirmed) return '默认为零'
+  return confirmed === fundingDate.value ? '当日已确认' : `沿用 ${confirmed} 确认值`
+})
+const fundingEdits = computed(() => {
+  const currentCash = account.value?.opening_cash
+  const date = fundingDate.value
+  return {
+    ...(openingCash.value && (currentCash == null || Number(openingCash.value) !== Number(currentCash))
+      ? { opening_cash: openingCash.value } : {}),
+    ...(date && netFunding.value && (appliedFunding.value == null || Number(netFunding.value) !== Number(appliedFunding.value))
+      ? { net_funding: netFunding.value, as_of: date } : {}),
+  }
+})
+const hasFundingEdits = computed(() => Object.keys(fundingEdits.value).length > 0)
 const monthBlocker = computed(() => data.value?.month === month.value
   ? data.value?.days.find(day => day.status === 'insufficient' && day.blocking_holdings_date)
   : undefined)
@@ -136,13 +160,10 @@ async function confirmRange(): Promise<void> {
 
 async function confirmFunding(): Promise<void> {
   const current = data.value
-  if (!current || (!openingCash.value && !netFunding.value)) return
+  if (!current || loading.value || !hasFundingEdits.value) return
+  const changes = fundingEdits.value
   await commit(async () => {
-    await ledgerRequest('/funding', {
-      revision: current.revision,
-      ...(openingCash.value ? { opening_cash: openingCash.value } : {}),
-      ...(netFunding.value ? { net_funding: netFunding.value, as_of: current.account_summary.as_of } : {}),
-    })
+    await ledgerRequest('/funding', { revision: current.revision, ...changes })
     await load()
     notice.value = '资金已确认。'
   })
@@ -194,12 +215,11 @@ async function fillMarketEvidence(): Promise<void> {
 }
 
 watch(month, load, { immediate: true })
-watch(() => data.value?.revision, () => {
+watch([() => data.value?.revision, () => account.value?.opening_cash], () => {
   openingCash.value = account.value?.opening_cash ?? ''
-  netFunding.value = account.value?.net_funding ?? ''
 })
-watch(() => account.value?.as_of, () => {
-  netFunding.value = account.value?.net_funding ?? ''
+watch([() => data.value?.revision, fundingDate, appliedFunding], () => {
+  netFunding.value = fundingDate.value ? appliedFunding.value ?? '' : ''
 })
 watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], () => {
   const bounds = marketBounds.value
@@ -284,11 +304,14 @@ watch([month, () => marketBounds.value?.start, () => marketBounds.value?.end], (
           <summary>确认资金</summary>
           <form class="pnl-form" @submit.prevent="confirmFunding">
             <label>期初现金（元）<input v-model.trim="openingCash" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" /></label>
-            <label v-if="account.as_of && account.as_of > data.opening_date">
-              累计净入金（元）<input v-model.trim="netFunding" inputmode="decimal" pattern="-?[0-9]+([.][0-9]{1,2})?" />
+            <label v-if="fundingDate">
+              累计净入金（元）<input v-model.trim="netFunding" inputmode="decimal" pattern="-?[0-9]+([.][0-9]{1,2})?"
+                :aria-describedby="fundingSource ? 'pnl-funding-source' : undefined" />
             </label>
-            <p>累计净入金为入金减出金，确认无变动填 0。</p>
-            <button type="submit" class="pnl-button" :disabled="saving || loading || (!openingCash && !netFunding)">确认</button>
+            <button type="submit" class="pnl-button" :disabled="saving || loading || !hasFundingEdits">确认</button>
+            <p v-if="fundingSource" id="pnl-funding-source" class="pnl-muted pnl-funding-source">
+              计算采用 {{ amount(appliedFunding) }} · {{ fundingSource }}
+            </p>
           </form>
         </details>
       </section>

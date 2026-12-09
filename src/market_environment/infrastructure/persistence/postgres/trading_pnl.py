@@ -6,6 +6,7 @@ import json
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 
 from sqlalchemy import Connection, text
@@ -73,6 +74,14 @@ class PostgresTradingPnl:
             SELECT as_of, amount FROM trading_pnl_funding
             WHERE opening_date=:opening AND as_of IN (:opening, :through)
         """, opening=opening, through=through)}
+
+    def latest_net_funding(self, opening: date, through: date) -> tuple[date, Decimal] | None:
+        row = self._one("""
+            SELECT as_of, amount FROM trading_pnl_funding
+            WHERE opening_date=:opening AND as_of > :opening AND as_of <= :through
+            ORDER BY as_of DESC LIMIT 1
+        """, opening=opening, through=through)
+        return (row["as_of"], row["amount"]) if row is not None else None
 
     def put_funding(self, opening: date, amounts) -> None:
         for day, amount in amounts.items():

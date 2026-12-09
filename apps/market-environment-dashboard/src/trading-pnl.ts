@@ -101,6 +101,8 @@ export interface AccountSummary {
   latest_verified: boolean
   opening_cash: string | null
   net_funding: string | null
+  effective_net_funding: string | null
+  net_funding_confirmed_as_of: string | null
   total_assets: AccountMetric
   market_value: AccountMetric
   total_pnl: AccountMetric

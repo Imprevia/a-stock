@@ -58,6 +58,9 @@ class Ledger:
     def funding(self, opening, through):
         return {}
 
+    def latest_net_funding(self, opening, through):
+        return None
+
     def action_observations(self, start, end):
         return {key: value for key, value in self.observations.items() if start <= key[0] <= end}
 

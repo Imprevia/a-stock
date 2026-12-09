@@ -782,19 +782,68 @@ def test_account_overview_uses_latest_date_and_independent_evidence(ledger_db):
     post(client, "/coverage", {"start": day, "end": third.isoformat(), "kind": "complete", "revision": latest["revision"]})
     post(client, "/evidence", {"valuations": [
         valuation(day, "98.50"), valuation(second.isoformat(), None, cash="10"),
-        valuation(third.isoformat(), "100"),
+        valuation(third.isoformat(), None),
     ]})
+    blocked = get(client, "/months/2025-05")["account_summary"]
+    assert blocked["total_assets"]["amount"] is None
+    assert f"missing-close:{third.isoformat()}:{CODE}" in blocked["total_assets"]["issues"]
+    post(client, "/evidence", {"valuations": [valuation(third.isoformat(), "100")]})
     overview = get(client, "/months/2025-05")["account_summary"]
     assert overview["as_of"] == third.isoformat()
     assert overview["market_value"]["amount"] == "10000.00"
     assert overview["total_pnl"]["amount"] == "190.00"
-    assert overview["total_assets"]["issues"] == ["opening-cash-missing", "net-funding-missing"]
+    assert overview["total_assets"]["issues"] == ["opening-cash-missing"]
     revision = get(client, "/months/2026-01")["revision"]
-    post(client, "/funding", {"revision": revision, "opening_cash": "10000", "as_of": third.isoformat(), "net_funding": "-100"})
+    revision = post(client, "/funding", {"revision": revision, "opening_cash": "10000"})["revision"]
+    defaulted = get(client, "/months/2025-05")["account_summary"]
+    assert defaulted["total_assets"] == {"amount": "10190.00", "status": "ok", "issues": []}
+    assert defaulted["net_funding"] is None
+    assert defaulted["effective_net_funding"] == "0.00"
+    assert defaulted["net_funding_confirmed_as_of"] is None
+    with trading_pnl_store(ledger_db)() as repo:
+        assert repo.state()["revision"] == revision
+        assert repo.funding(PREVIOUS, third) == {PREVIOUS: Decimal("10000.00")}
+        assert repo.latest_net_funding(PREVIOUS, third) is None
+    post(client, "/funding", {"revision": revision, "as_of": third.isoformat(), "net_funding": "-100"})
     updated = get(client, "/months/2026-01")["account_summary"]
     assert updated["total_assets"]["amount"] == "10090.00"
     assert updated["total_pnl"] == overview["total_pnl"]
     assert updated["market_value"] == overview["market_value"]
+    assert market.calls == []
+
+
+def test_account_overview_carries_latest_confirmed_net_funding_across_settled_days(ledger_db):
+    second, third, fourth = (date(2026, 1, day) for day in (22, 23, 27))
+    market = FixtureMarketEvidence([])
+    client = ledger_client(ledger_db, source=market, settled=fourth)
+    set_up(client)
+    revision = get(client, "/months/2026-01")["revision"]
+    revision = cover(client, DAY.isoformat(), revision, kind="no-trades", end=fourth.isoformat())
+
+    def confirm(day, amount, **fields):
+        nonlocal revision
+        revision = post(client, "/funding", {"revision": revision, "as_of": day.isoformat(),
+                                            "net_funding": amount, **fields})["revision"]
+
+    def summary_at(day):
+        view = ledger_client(ledger_db, source=market, settled=day)
+        month = get(view, "/months/2026-01")
+        assert month["revision"] == revision
+        assert month["account_summary"]["as_of"] == day.isoformat()
+        return month["account_summary"]
+
+    def funding_used(summary):
+        return (summary["net_funding"], summary["effective_net_funding"], summary["net_funding_confirmed_as_of"],
+                summary["total_assets"]["amount"])
+
+    confirm(DAY, "1000", opening_cash="10000")
+    confirm(third, "-120")
+    assert funding_used(summary_at(second)) == (None, "1000.00", DAY.isoformat(), "11000.00")
+    assert funding_used(summary_at(third)) == ("-120.00", "-120.00", third.isoformat(), "9880.00")
+    assert funding_used(summary_at(fourth)) == (None, "-120.00", third.isoformat(), "9880.00")
+    confirm(third, "0")
+    assert funding_used(summary_at(third)) == ("0.00", "0.00", third.isoformat(), "10000.00")
+    assert funding_used(summary_at(fourth)) == (None, "0.00", third.isoformat(), "10000.00")
     assert market.calls == []
 
 

@@ -9,6 +9,7 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`default-trading-pnl-net-funding`](default-trading-pnl-net-funding.md) | Codex | 本地验收完成，OpenSpec 已归档（4/4） | 2026-12-10 |
 | [`deploy-pnl-stock-names-20261203`](deploy-pnl-stock-names-20261203.md) | Codex | 生产发布及只读验收完成（revision 198） | 2026-12-03 |
 | [`fix-pnl-detail-missing-stock-names`](fix-pnl-detail-missing-stock-names.md) | Codex | 本地验收完成，OpenSpec 已归档（6/6） | 2026-12-03 |
 | [`fix-same-day-pnl-retry`](fix-same-day-pnl-retry.md) | Codex | 当日已补算，接续已上线，待自然盘后验收 | 2026-12-02 |

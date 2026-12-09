@@ -209,19 +209,22 @@ describe('盈亏日历', () => {
     refreshed.wrapper.unmount()
   })
 
-  it('历史月份保留最新账户概览，补录明确确认的零净入金', async () => {
+  it('无需确认零净入金即可显示总资产，显式保存成功后才更新金额', async () => {
     const requests: unknown[] = []
+    let saved = false
     const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith('/funding')) {
         requests.push(JSON.parse(String(options?.body)))
+        if (requests.length === 1) return response({ detail: '暂时无法保存' }, 503)
+        saved = true
         return response({ revision: 8 })
       }
       return response({
-        ...january, month: url.split('/').at(-1), revision: requests.length ? 8 : 7,
+        ...january, month: url.split('/').at(-1), revision: saved ? 8 : 7,
         account_summary: {
-          as_of: '2026-11-27', latest_verified: true, opening_cash: '100000.00', net_funding: requests.length ? '0.00' : null,
-          total_assets: requests.length ? { amount: '99500.00', status: 'ok', issues: [] }
-            : { amount: null, status: 'insufficient', issues: ['net-funding-missing'] },
+          as_of: '2026-11-27', latest_verified: true, opening_cash: '100000.00', net_funding: saved ? '1000.00' : null,
+          effective_net_funding: saved ? '1000.00' : '0.00', net_funding_confirmed_as_of: saved ? '2026-11-27' : null,
+          total_assets: { amount: saved ? '100500.00' : '99500.00', status: 'ok', issues: [] },
           market_value: { amount: '39500.00', status: 'ok', issues: [] },
           total_pnl: { amount: '-500.00', status: 'estimated', issues: ['coverage-unconfirmed'] },
         },
@@ -230,17 +233,73 @@ describe('盈亏日历', () => {
     vi.stubGlobal('fetch', fetcher)
     const { wrapper } = await page('/trading-pnl?month=2026-01')
     const overview = () => wrapper.get('[aria-label="账户概览"]')
-    expect(overview().text()).toContain('待确认截至当日的累计净入金')
+    expect(overview().text()).toContain('¥99,500.00')
+    expect(overview().get('#pnl-funding-source').text()).toContain('默认为零')
+    expect(overview().get('button[type="submit"]').attributes()).toHaveProperty('disabled')
     expect(overview().text()).toContain('估算 · 流水待确认')
     await wrapper.get('[aria-label="下一月"]').trigger('click')
     await flushPromises()
     expect(overview().text()).toContain('2026-11-27 收盘')
     expect(overview().text()).toContain('¥39,500.00')
-    await overview().findAll('input')[1]!.setValue('0')
+    expect(overview().text()).toContain('¥99,500.00')
+    expect(requests).toEqual([])
+    const net = overview().findAll('input')[1]!
+    expect(net.element.value).toBe('0.00')
+    await net.setValue('1000')
+    expect(overview().text()).toContain('¥99,500.00')
+    expect(requests).toEqual([])
     await overview().get('form').trigger('submit')
     await flushPromises()
-    expect(requests).toEqual([{ revision: 7, opening_cash: '100000.00', net_funding: '0', as_of: '2026-11-27' }])
+    expect(wrapper.text()).toContain('暂时无法保存')
     expect(overview().text()).toContain('¥99,500.00')
+    expect(net.element.value).toBe('1000')
+    await overview().get('form').trigger('submit')
+    await flushPromises()
+    const expected = { revision: 7, net_funding: '1000', as_of: '2026-11-27' }
+    expect(requests).toEqual([expected, expected])
+    expect(overview().text()).toContain('¥100,500.00')
+    expect(overview().text()).toContain('¥39,500.00')
+    expect(overview().text()).toContain('500.00')
+    expect(overview().get('#pnl-funding-source').text()).toContain('当日已确认')
+    wrapper.unmount()
+  })
+
+  it('结算日变化后重置旧日期的净入金草稿，单独保存期初现金', async () => {
+    const requests: unknown[] = []
+    const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/funding')) {
+        requests.push(JSON.parse(String(options?.body)))
+        return response({ revision: 8 })
+      }
+      const latest = url.endsWith('/2026-02')
+      return response({
+        ...january, month: url.split('/').at(-1), revision: requests.length ? 8 : 7,
+        account_summary: {
+          as_of: latest ? '2026-11-30' : '2026-11-27', latest_verified: true,
+          opening_cash: requests.length ? '100000.00' : null, net_funding: null,
+          effective_net_funding: '1000.00', net_funding_confirmed_as_of: '2026-11-26',
+          total_assets: requests.length ? { amount: '101000.00', status: 'ok', issues: [] }
+            : { amount: null, status: 'insufficient', issues: ['opening-cash-missing'] },
+          market_value: { amount: '0.00', status: 'ok', issues: [] },
+          total_pnl: { amount: '0.00', status: 'ok', issues: [] },
+        },
+      })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const { wrapper } = await page('/trading-pnl?month=2026-01')
+    const overview = () => wrapper.get('[aria-label="账户概览"]')
+    expect(overview().get('#pnl-funding-source').text()).toContain('沿用 2026-11-26 确认值')
+    await overview().findAll('input')[1]!.setValue('800')
+    await wrapper.get('[aria-label="下一月"]').trigger('click')
+    await flushPromises()
+    expect(overview().text()).toContain('2026-11-30 收盘')
+    expect(overview().findAll('input')[1]!.element.value).toBe('1000.00')
+    expect(overview().get('button[type="submit"]').attributes()).toHaveProperty('disabled')
+    await overview().findAll('input')[0]!.setValue('100000')
+    await overview().get('form').trigger('submit')
+    await flushPromises()
+    expect(requests).toEqual([{ revision: 7, opening_cash: '100000' }])
+    expect(overview().text()).toContain('¥101,000.00')
     wrapper.unmount()
   })
 
