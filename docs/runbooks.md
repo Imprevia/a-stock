@@ -984,6 +984,8 @@ active/suspended CronJob 或无法确定状态即停止，不提供 mutation/cle
 
 2026-12-03 23:04（上海时间），`a-stock` 已发布股票简称修复 `0bc0015` 至 Helm revision 198。仅应用镜像标签发生变化。LAN 和 Tailscale 各读回 422 行逐股详情，原先缺少简称的 313 行已全部补齐。桌面和 390px 视口均显示「历史简称」标记。[发布记录](exec-plans/active/deploy-pnl-stock-names-20261203.md)
 
+2026-12-10 00:56（上海时间），`a-stock` 已发布 `827a069` 至 Helm revision 199。应用镜像包含盈亏日历自动计算总资产的修复。LAN 和 Tailscale 的健康和账户概览读回一致，桌面和 390px 视口通过只读验收。[发布记录](exec-plans/active/deploy-pnl-net-funding-20261210.md)
+
 同一域名的 HTTPS `443` 由 Tailscale Serve 转发到 `127.0.0.1:80`，再由 NGINX 转发到 `127.0.0.1:3080` 上的 DeepSeek Harness Web UI。1.21 的 `443` 局域网监听也走同一后端。旧的 `8443` 入口仅为历史建议，当前没有监听。1.20 的 `6443` 只供集群本机访问，1.21 的 Helm/kubectl 默认经临时 SSH 回环隧道管理。
 
 #### Tailscale 交易截图导入返回 413
