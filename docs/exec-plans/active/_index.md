@@ -9,6 +9,7 @@
 
 | 计划 | 负责人 | 状态 | 最后更新 |
 |------|--------|------|----------|
+| [`add-daily-limit-report-skill`](add-daily-limit-report-skill.md) | Codex | 历史回放通过，定时任务已配置，待首次投递 | 2026-12-19 |
 | [`deploy-pnl-net-funding-20261210`](deploy-pnl-net-funding-20261210.md) | Codex | 生产发布及只读验收完成（revision 199） | 2026-12-10 |
 | [`default-trading-pnl-net-funding`](default-trading-pnl-net-funding.md) | Codex | 本地验收完成，OpenSpec 已归档（4/4） | 2026-12-10 |
 | [`deploy-pnl-stock-names-20261203`](deploy-pnl-stock-names-20261203.md) | Codex | 生产发布及只读验收完成（revision 198） | 2026-12-03 |

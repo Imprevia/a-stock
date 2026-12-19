@@ -65,6 +65,7 @@ a-stock：面向盘后研究的 A 股分析与交易规则工程工作区。产�
 - 交易系统机器规则库：`trading-rules/`；YAML 是执行事实源，`coverage.yaml` 覆盖全部文档规则 ID。
 - 交易知识 MCP：`src/trading_knowledge/`；消费上述 Git 事实源，索引放在被忽略的 `.artifacts/knowledge-base/`，不进入市场环境 API 或生产数据库。
 - 交易系统目录索引：`docs/trading-system-directory.md` 与 `docs/trading-system-quantified-directory.md`；目录结构变化时与 `AGENTS.md` 一并更新。
+- 每日涨跌停盘后报告：`.agents/skills/a-stock-daily-limit-report/`。`scripts/report.py` 固定日期及 revision，只读完整股票池，复核晋级交集，按固定聊天格式渲染报告。行业使用既有同花顺一级成分缓存，报告注明日期。会话任务负责 16:00 投递与快照延迟补查，不触发采集。
 - 每日市场环境与高/中/低位亏钱效应联合复盘：`.agents/skills/a-stock-daily-tier-summary/`；确定性分析由其 `scripts/analyze_tier_summary.py` 承担，数据合同与描述性方法分别位于 `references/data-contract.md` 和 `references/methodology.md`。
 - QTS-04 共享底座：`.agents/skills/qts04-core/scripts/qts04/`；`client.py` 封装 `hithink-finance` 调用与凭据，`cache.py` 管理日线缓存，`contract.py` 负责 `schemaVersion`/`reportId`，`model.py` 统一 Bar 归一化，`predicate.py` 与 `check.py` 提供结构化谓词和文章校验；STEP 1/STEP 2 通过同名 shim 复用。
 - QTS-04 STEP 1 板块层定向：`.agents/skills/a-stock-qts04-sector-direction/`；由 `scripts/sector_pipeline.py` 编排共享底座与 `scoring.py`，`contract.py` 负责 STEP 1 的 `config`/`reportId`，`predicate.py` 负责结构化确认/失效条件，`check_report.py` 负责呈现前的机械校验；数据契约与规则口径分别位于 `references/data-contract.md` 和 `references/scoring-rules.md`。
